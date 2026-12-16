@@ -21,6 +21,17 @@ const DEFAULT_DIRECTORY_ROWS: usize = 10;
 const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
 const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif";
 
+/// Keys listed in the help window; keep in sync with the handling of input.
+const KEY_BINDINGS: [(&str, &str); 7] = [
+    ("F1", "Show or close this help"),
+    ("C", "Open or close the configuration"),
+    ("L", "Show or hide the side panel"),
+    ("H", "Switch the side panel between files and history"),
+    ("S", "Switch between scaled to view and original size"),
+    ("Enter", "Go to the typed directory"),
+    ("Esc", "Close help, configuration, history or path edit box"),
+];
+
 /// Parts of the window which refresh their contents when the cursor enters them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Area {
@@ -64,6 +75,7 @@ pub struct Application {
     path_input: Option<String>,
     /// Give the edit box focus when it's drawn for the first time.
     focus_path_input: bool,
+    show_help: bool,
 }
 
 impl Application {
@@ -138,6 +150,7 @@ impl Application {
             checked: None,
             path_input: None,
             focus_path_input: false,
+            show_help: false,
         };
 
         match path {
@@ -243,6 +256,28 @@ impl Application {
             },
             // Success, or an error which gets reported.
             _ => self.change_directory(target),
+        }
+    }
+
+    fn help(&mut self, ctx: &egui::Context) {
+        let modal = egui::Modal::new(egui::Id::unique("help")).show(ctx, |ui| {
+            ui.heading("Keyboard shortcuts");
+            ui.separator();
+            egui::Grid::new("key bindings")
+                .num_columns(2)
+                .striped(true)
+                .show(ui, |ui| {
+                    for (key, action) in KEY_BINDINGS {
+                        ui.strong(key);
+                        ui.label(action);
+                        ui.end_row();
+                    }
+                });
+        });
+
+        // Escape or a click outside of the window.
+        if modal.should_close() {
+            self.show_help = false;
         }
     }
 
@@ -591,6 +626,14 @@ fn list_directory(dir: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
 
 impl eframe::App for Application {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // F1 works also while typing; other keys are blocked by the help window.
+        if ctx.input(|i| i.key_pressed(Key::F1)) {
+            self.show_help = !self.show_help;
+        }
+        if self.show_help {
+            return;
+        }
+
         // Letters typed into a text field are not shortcuts.
         if ctx.egui_wants_keyboard_input() {
             return;
@@ -636,6 +679,10 @@ impl eframe::App for Application {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let previous = self.hovered.take();
+
+        if self.show_help {
+            self.help(ui.ctx());
+        }
 
         if self.show_config {
             egui::CentralPanel::default().show(ui, |ui| self.config(ui));
