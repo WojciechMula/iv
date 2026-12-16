@@ -136,6 +136,9 @@ pub struct Application {
     sort_ascending: bool,
     /// Pass through directories which only lead to another one.
     skip_empty: bool,
+    /// The image expected to be selected next, until it's loaded.
+    prefetch: Option<PathBuf>,
+    prefetch_started: bool,
 }
 
 impl Application {
@@ -243,6 +246,8 @@ impl Application {
             sort_by,
             sort_ascending,
             skip_empty,
+            prefetch: None,
+            prefetch_started: false,
         };
         app.set_files(files);
 
@@ -264,6 +269,7 @@ impl Application {
                 .insert(self.current_dir.clone(), name.to_owned());
         }
         self.path = Some(path);
+        self.prefetch = None;
     }
 
     /// Files which pass the filters, in the order of the list.
@@ -287,7 +293,17 @@ impl Application {
         };
 
         let path = files[index].clone();
+        // The one which follows if the user keeps going; none at the ends.
+        let following = match step {
+            Move::Next | Move::Previous => moved_index(Some(index), files.len(), step)
+                .filter(|&following| following != index)
+                .map(|following| files[following].clone()),
+            Move::First | Move::Last => None,
+        };
+
         self.select(path);
+        self.prefetch = following;
+        self.prefetch_started = false;
         self.scroll_to_selected = true;
     }
 
@@ -482,17 +498,45 @@ impl Application {
     /// Drops the cached image if its file has changed since it was displayed.
     fn check_image(&mut self, ctx: &egui::Context) {
         self.checked = self.path.clone();
-        let Some(path) = &self.path else {
-            return;
-        };
+        if let Some(path) = self.path.clone() {
+            self.drop_changed(ctx, &path);
+        }
+    }
 
+    /// Drops the cached image if the file has changed since it was last loaded.
+    fn drop_changed(&mut self, ctx: &egui::Context, path: &Path) {
         let stamp = stamp(path);
         if self
             .stamps
-            .insert(path.clone(), stamp)
+            .insert(path.to_owned(), stamp)
             .is_some_and(|old| old != stamp)
         {
             image_cache::forget(ctx, &image_uri(path));
+        }
+    }
+
+    /// Continues loading of the image expected to be selected next.
+    fn load_ahead(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.prefetch.clone() else {
+            return;
+        };
+
+        let uri = image_uri(&path);
+        if !self.prefetch_started {
+            self.prefetch_started = true;
+            self.drop_changed(ctx, &path);
+            self.cache.used(uri.clone());
+            // The displayed image is the last one to be forgotten.
+            if let Some(shown) = &self.path {
+                self.cache.used(image_uri(shown));
+            }
+        } else if !self.cache.contains(&uri) {
+            // Forgotten to stay within the limit, so don't load it again.
+            self.prefetch = None;
+            return;
+        }
+        if image_cache::prefetch(ctx, &uri) {
+            self.prefetch = None;
         }
     }
 
@@ -1093,6 +1137,8 @@ impl eframe::App for Application {
             self.move_selection(step);
             ui.ctx().request_repaint();
         }
+
+        self.load_ahead(ui.ctx());
 
         if let Some(area) = self.hovered
             && previous != Some(area)

@@ -16,6 +16,10 @@ impl ImageCache {
         }
     }
 
+    pub fn contains(&self, uri: &str) -> bool {
+        self.used.iter().any(|other| other == uri)
+    }
+
     /// Forgets the least recently used images until the rest fits in `limit` bytes.
     /// The most recent one stays, however large it is.
     pub fn trim(&mut self, ctx: &egui::Context, limit: usize) {
@@ -24,6 +28,22 @@ impl ImageCache {
             forget(ctx, &uri);
         }
     }
+}
+
+/// Loads the image ahead of its display. Loading is done in the background, so
+/// call it again until it returns `true`: the image is ready, or can't be.
+pub fn prefetch(ctx: &egui::Context, uri: &str) -> bool {
+    // Animated images are displayed one frame at a time.
+    let first_frame;
+    let uri = if uri.to_lowercase().ends_with(".gif") {
+        first_frame = format!("{uri}#0");
+        &first_frame
+    } else {
+        uri
+    };
+    let poll = ctx.try_load_texture(uri, Default::default(), egui::SizeHint::default());
+
+    !matches!(poll, Ok(egui::load::TexturePoll::Pending { .. }))
 }
 
 /// Bytes held by all loaders: file contents, decoded pixels and textures.
@@ -135,6 +155,30 @@ mod test {
         cache.trim(&ctx, 0);
         assert_eq!(byte_size(&ctx), one);
         assert_eq!(cache.used, [uris[0].clone()]);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn images_are_prefetched() {
+        let dir = test_dir("prefetch");
+        let ctx = context();
+        image::RgbImage::new(100, 100)
+            .save(dir.join("a.png"))
+            .unwrap();
+        let uri = uri(&dir, "a.png");
+
+        let ready = (0..1000).any(|_| {
+            let mut ready = false;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ready = prefetch(ui.ctx(), &uri);
+            });
+            output.textures_delta.clear();
+            std::thread::sleep(Duration::from_millis(5));
+            ready
+        });
+        assert!(ready);
+        assert!(byte_size(&ctx) > 2 * 100 * 100 * 4);
 
         std::fs::remove_dir_all(dir).unwrap();
     }
