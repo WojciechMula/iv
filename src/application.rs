@@ -511,7 +511,9 @@ impl Application {
             .insert(path.to_owned(), stamp)
             .is_some_and(|old| old != stamp)
         {
-            image_cache::forget(ctx, &image_uri(path));
+            for original_size in [false, true] {
+                image_cache::forget(ctx, &image_uri(path, original_size));
+            }
         }
     }
 
@@ -521,14 +523,14 @@ impl Application {
             return;
         };
 
-        let uri = image_uri(&path);
+        let uri = image_uri(&path, self.original_size);
         if !self.prefetch_started {
             self.prefetch_started = true;
             self.drop_changed(ctx, &path);
             self.cache.used(uri.clone());
             // The displayed image is the last one to be forgotten.
             if let Some(shown) = &self.path {
-                self.cache.used(image_uri(shown));
+                self.cache.used(image_uri(shown, self.original_size));
             }
         } else if !self.cache.contains(&uri) {
             // Forgotten to stay within the limit, so don't load it again.
@@ -654,8 +656,13 @@ impl Application {
         let view = ui.available_size();
         // One image pixel per screen pixel, also on HiDPI screens.
         let scale = 1.0 / ui.ctx().pixels_per_point();
-        let mut image = egui::Image::new(image_uri(path)).fit_to_original_size(scale);
-        if !self.original_size {
+        let uri = image_uri(path, self.original_size);
+        let preview = uri.starts_with(cr3::PREVIEW_SCHEME);
+        let mut image = egui::Image::new(uri).fit_to_original_size(scale);
+        if preview {
+            // Fills the view as the full size image would do.
+            image = image.fit_to_exact_size(view);
+        } else if !self.original_size {
             // Limits only images larger than the view, smaller ones are not scaled up.
             image = image.max_size(view);
         }
@@ -770,11 +777,12 @@ impl Application {
     }
 }
 
-fn image_uri(path: &Path) -> String {
-    let scheme = if has_extension(path, &["cr3".to_owned()]) {
-        cr3::SCHEME
-    } else {
-        "file://"
+/// What to load to show the image, either fitted to the view or in original size.
+fn image_uri(path: &Path, original_size: bool) -> String {
+    let scheme = match has_extension(path, &["cr3".to_owned()]) {
+        true if original_size => cr3::SCHEME,
+        true => cr3::PREVIEW_SCHEME,
+        false => "file://",
     };
 
     format!("{scheme}{}", path.display())
@@ -1085,7 +1093,7 @@ impl eframe::App for Application {
         let previous = self.hovered.take();
 
         if let Some(path) = &self.path {
-            self.cache.used(image_uri(path));
+            self.cache.used(image_uri(path, self.original_size));
         }
         self.cache.trim(ui.ctx(), self.cache_limit_mb * MEGABYTE);
 

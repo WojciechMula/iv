@@ -1,7 +1,8 @@
-//! Shows the full size JPEG image stored in Canon CR3 raw files.
+//! Shows the JPEG images stored in Canon CR3 raw files.
 //!
 //! A CR3 file is an ISO base media file: the `moov` box describes tracks, one
-//! of which is a JPEG image, its data kept in the `mdat` box.
+//! of which is a full size JPEG image, its data kept in the `mdat` box. A smaller
+//! preview, much faster to decode, is kept in the `PRVW` box.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -13,8 +14,9 @@ use std::task::Poll;
 use egui::load::{Bytes, BytesLoadResult, BytesLoader, BytesPoll, LoadError};
 use egui::mutex::Mutex;
 
-/// Scheme of URIs handled by `Cr3Loader`, followed by a path.
+/// Schemes of URIs handled by `Cr3Loader`, followed by a path.
 pub const SCHEME: &str = "cr3://";
+pub const PREVIEW_SCHEME: &str = "cr3-preview://";
 
 /// Guard against damaged files which declare huge sizes.
 const MAX_SIZE: u64 = 256 * 1024 * 1024;
@@ -22,6 +24,11 @@ const MAX_SIZE: u64 = 256 * 1024 * 1024;
 /// Identifier of the `uuid` box with Canon metadata.
 const CANON_UUID: [u8; 16] = [
     0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48,
+];
+
+/// Identifier of the `uuid` box with the preview.
+const PREVIEW_UUID: [u8; 16] = [
+    0xea, 0xf4, 0x2b, 0x5e, 0x1c, 0x98, 0x4b, 0x88, 0xb9, 0xfb, 0xb7, 0xdc, 0x40, 0x6e, 0x4d, 0x16,
 ];
 
 /// Size of a `CRAW` sample entry which precedes its child boxes.
@@ -62,17 +69,26 @@ fn be32(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
 }
 
-/// Reads the body of the `moov` box.
-fn read_moov(file: &mut (impl Read + Seek)) -> io::Result<Vec<u8>> {
+/// Reads the body of the first top level box of the type, whose body starts
+/// with `prefix`.
+fn read_box(file: &mut (impl Read + Seek), wanted: &[u8; 4], prefix: &[u8]) -> io::Result<Vec<u8>> {
     let mut position = 0;
     loop {
         file.seek(SeekFrom::Start(position))?;
         let mut header = Vec::new();
         file.by_ref().take(16).read_to_end(&mut header)?;
-        let (kind, size, length) = box_header(&header).ok_or_else(|| invalid("no moov box"))?;
+        let (kind, size, length) = box_header(&header).ok_or_else(|| invalid("no such box"))?;
 
-        if &kind == b"moov" {
-            return read_at(file, position + length as u64, size);
+        if &kind == wanted {
+            let body = position + length as u64;
+            file.seek(SeekFrom::Start(body))?;
+            let mut start = Vec::new();
+            file.by_ref()
+                .take(prefix.len() as u64)
+                .read_to_end(&mut start)?;
+            if start == prefix {
+                return read_at(file, body, size);
+            }
         }
         position = position
             .checked_add(length as u64)
@@ -162,17 +178,40 @@ fn invalid(message: &str) -> io::Error {
 
 /// Returns the full size JPEG image, with the orientation of the raw file.
 fn read_jpeg(file: &mut (impl Read + Seek)) -> io::Result<Vec<u8>> {
-    let moov = read_moov(file)?;
+    let moov = read_box(file, b"moov", &[])?;
     let (offset, size) = boxes(&moov)
         .filter(|(kind, _)| kind == b"trak")
         .find_map(|(_, track)| jpeg_track(track))
         .ok_or_else(|| invalid("no JPEG image"))?;
 
-    let mut jpeg = read_at(file, offset, size)?;
+    let jpeg = read_at(file, offset, size)?;
+    rotated(jpeg, &moov)
+}
+
+/// Returns the preview, with the orientation of the raw file.
+fn read_preview(file: &mut (impl Read + Seek)) -> io::Result<Vec<u8>> {
+    let moov = read_box(file, b"moov", &[])?;
+    let data = read_box(file, b"uuid", &PREVIEW_UUID)?;
+    let jpeg = preview_jpeg(&data).ok_or_else(|| invalid("no preview"))?;
+
+    rotated(jpeg.to_vec(), &moov)
+}
+
+/// The JPEG image in the body of the `uuid` box with the preview.
+fn preview_jpeg(data: &[u8]) -> Option<&[u8]> {
+    // The identifier and eight more bytes precede the box.
+    let preview = child(data.get(PREVIEW_UUID.len() + 8..)?, b"PRVW")?;
+    let size = usize::try_from(be32(preview, 12)?).ok()?;
+
+    preview.get(16..16usize.checked_add(size)?)
+}
+
+/// Checks that it's a JPEG image and adds the orientation of the raw file.
+fn rotated(mut jpeg: Vec<u8>, moov: &[u8]) -> io::Result<Vec<u8>> {
     if !jpeg.starts_with(&[0xff, 0xd8]) {
         return Err(invalid("not a JPEG image"));
     }
-    if let Some(orientation) = orientation(&moov) {
+    if let Some(orientation) = orientation(moov) {
         set_orientation(&mut jpeg, orientation);
     }
 
@@ -193,7 +232,11 @@ impl BytesLoader for Cr3Loader {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str) -> BytesLoadResult {
-        let Some(path) = uri.strip_prefix(SCHEME) else {
+        let (path, preview) = if let Some(path) = uri.strip_prefix(SCHEME) {
+            (path, false)
+        } else if let Some(path) = uri.strip_prefix(PREVIEW_SCHEME) {
+            (path, true)
+        } else {
             return Err(LoadError::NotSupported);
         };
 
@@ -216,7 +259,14 @@ impl BytesLoader for Cr3Loader {
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
                     let result = File::open(&path)
-                        .and_then(|mut file| read_jpeg(&mut file))
+                        .and_then(|mut file| {
+                            if preview {
+                                // Not every file has to have one.
+                                read_preview(&mut file).or_else(|_| read_jpeg(&mut file))
+                            } else {
+                                read_jpeg(&mut file)
+                            }
+                        })
                         .map(Arc::from)
                         .map_err(|err| format!("{}: {err}", path.display()));
 
@@ -305,6 +355,27 @@ mod test {
             image::codecs::jpeg::JpegDecoder::new(Cursor::new(&extracted[..])).unwrap();
         let orientation = image::ImageDecoder::orientation(&mut decoder).unwrap();
         assert_eq!(orientation, image::metadata::Orientation::Rotate90);
+    }
+
+    #[test]
+    fn preview_is_extracted() {
+        let jpeg = [0xff, 0xd8, 1, 2, 0xff, 0xd9];
+        let size = (jpeg.len() as u32).to_be_bytes();
+        let preview = boxed("PRVW", &[&[0; 12], &size, &jpeg]);
+        let uuid = boxed("uuid", &[&PREVIEW_UUID, &[0; 8], &preview]);
+        let file = [cr3(&[0xff, 0xd8, 0xff, 0xd9], 6), uuid].concat();
+
+        let extracted = read_preview(&mut Cursor::new(&file)).unwrap();
+        // With the orientation segment after the start marker.
+        assert!(extracted.ends_with(&jpeg[2..]));
+        assert!(extracted.len() > jpeg.len());
+
+        let without = cr3(&[0xff, 0xd8, 0xff, 0xd9], 1);
+        assert!(read_preview(&mut Cursor::new(&without)).is_err());
+
+        for length in 0..file.len() {
+            assert!(read_preview(&mut Cursor::new(&file[..length])).is_err());
+        }
     }
 
     #[test]
