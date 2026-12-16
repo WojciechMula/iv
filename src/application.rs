@@ -30,6 +30,9 @@ const CACHE_LIMIT_RANGE: RangeInclusive<usize> = 0..=16384;
 const MEGABYTE: usize = 1024 * 1024;
 const SORT_BY_KEY: &str = "sort_by";
 const SORT_ASCENDING_KEY: &str = "sort_ascending";
+const SKIP_EMPTY_KEY: &str = "skip_empty";
+/// Stops skipping in case symbolic links form a cycle.
+const MAX_SKIPPED: usize = 64;
 const DEFAULT_DIRECTORY_ROWS: usize = 10;
 const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
 const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif";
@@ -130,6 +133,8 @@ pub struct Application {
     details: HashMap<PathBuf, Details>,
     sort_by: SortBy,
     sort_ascending: bool,
+    /// Pass through directories which only lead to another one.
+    skip_empty: bool,
 }
 
 impl Application {
@@ -201,6 +206,11 @@ impl Application {
             .and_then(|storage| storage.get_string(SORT_ASCENDING_KEY))
             .is_none_or(|value| value == "true");
 
+        let skip_empty = cc
+            .storage
+            .and_then(|storage| storage.get_string(SKIP_EMPTY_KEY))
+            .is_none_or(|value| value == "true");
+
         let mut app = Self {
             path: None,
             current_dir: dir,
@@ -229,6 +239,7 @@ impl Application {
             details: HashMap::new(),
             sort_by,
             sort_ascending,
+            skip_empty,
         };
         app.set_files(files);
 
@@ -526,7 +537,12 @@ impl Application {
             self.hovered = Some(Area::Directories);
         }
 
-        if let Some(dir) = clicked {
+        if let Some(mut dir) = clicked {
+            if self.skip_empty {
+                let up = Some(dir.as_path()) == self.current_dir.parent();
+                let extensions = parse_extensions(&self.extensions);
+                dir = skip_empty(dir, up, self.show_dotted, &extensions);
+            }
             self.change_directory(dir);
         }
     }
@@ -680,6 +696,10 @@ impl Application {
         ui.heading("Configuration");
         ui.separator();
         ui.checkbox(&mut self.show_dotted, "Show dotted files");
+        ui.checkbox(
+            &mut self.skip_empty,
+            "Skip directories with no images and a single subdirectory",
+        );
         ui.label("Supported extensions (comma separated):");
         ui.text_edit_singleline(&mut self.extensions);
         if ui.button("Restore default extensions").clicked() {
@@ -738,6 +758,43 @@ fn kept_offset(stored: f32, shown: f32, max: f32) -> f32 {
     } else {
         shown
     }
+}
+
+/// Follows directories which have no listed files and just one subdirectory.
+/// Returns the first one which is different: going down the only subdirectory
+/// is entered, going `up` the parent.
+fn skip_empty(mut dir: PathBuf, up: bool, show_dotted: bool, extensions: &[String]) -> PathBuf {
+    let listed = |path: &PathBuf| show_dotted || !is_dotted(path);
+
+    for _ in 0..MAX_SKIPPED {
+        let Ok((directories, files)) = list_directory(&dir) else {
+            break;
+        };
+        if files
+            .iter()
+            .any(|path| listed(path) && has_extension(path, extensions))
+        {
+            break;
+        }
+
+        let mut subdirectories = directories.into_iter().filter(listed);
+        let (Some(only), None) = (subdirectories.next(), subdirectories.next()) else {
+            break;
+        };
+
+        let next = if up {
+            dir.parent().map(Path::to_path_buf)
+        } else {
+            Some(only)
+        };
+        match next {
+            // Stay above a directory which can't be read.
+            Some(next) if std::fs::read_dir(&next).is_ok() => dir = next,
+            _ => break,
+        }
+    }
+
+    dir
 }
 
 /// Widgets added inside fill the whole width, with text aligned to the left.
@@ -961,6 +1018,7 @@ impl eframe::App for Application {
         storage.set_string(CACHE_LIMIT_KEY, self.cache_limit_mb.to_string());
         storage.set_string(SORT_BY_KEY, self.sort_by.label().to_owned());
         storage.set_string(SORT_ASCENDING_KEY, self.sort_ascending.to_string());
+        storage.set_string(SKIP_EMPTY_KEY, self.skip_empty.to_string());
         eframe::set_value(storage, SELECTED_KEY, &self.selected);
         eframe::set_value(storage, HISTORY_KEY, &self.history);
     }
@@ -1103,6 +1161,34 @@ mod test {
         // The user scrolled.
         assert_eq!(kept_offset(300.0, 320.0, 500.0), 320.0);
         assert_eq!(kept_offset(300.0, 80.0, 100.0), 80.0);
+    }
+
+    #[test]
+    fn skipping_directories() {
+        let root = std::env::temp_dir().join(format!("iv-skip-{}", std::process::id()));
+        // root/{a.png, x/y/z/{b.png, c.png}, other/}
+        let deep = root.join("top/x/y/z");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(root.join("top/x/.hidden")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::fs::write(root.join("top/x/y/notes.txt"), "").unwrap();
+        std::fs::write(deep.join("b.png"), "").unwrap();
+        let png = ["png".to_owned()];
+
+        let down = skip_empty(root.join("top"), false, false, &png);
+        assert_eq!(down, deep);
+        // "top" has one subdirectory, `root` has two.
+        let up = skip_empty(root.join("top/x/y"), true, false, &png);
+        assert_eq!(up, root);
+        // A shown hidden directory is a second subdirectory.
+        let down = skip_empty(root.join("top"), false, true, &png);
+        assert_eq!(down, root.join("top/x"));
+        // A listed file stops skipping.
+        let txt = ["txt".to_owned()];
+        let down = skip_empty(root.join("top"), false, false, &txt);
+        assert_eq!(down, root.join("top/x/y"));
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
