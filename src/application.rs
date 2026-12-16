@@ -17,17 +17,20 @@ const DIRECTORY_ROWS_KEY: &str = "directory_rows";
 const SELECTED_KEY: &str = "selected";
 const HISTORY_KEY: &str = "history";
 const HISTORY_LIMIT: usize = 100;
+/// Touchpads report points instead of lines; this many make one line.
+const POINTS_PER_LINE: f32 = 50.0;
 const DEFAULT_DIRECTORY_ROWS: usize = 10;
 const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
 const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif";
 
 /// Keys listed in the help window; keep in sync with the handling of input.
-const KEY_BINDINGS: [(&str, &str); 11] = [
+const KEY_BINDINGS: [(&str, &str); 12] = [
     ("F1", "Show or close this help"),
     ("Down / Right / PgDown / Space", "Next image"),
     ("Up / Left / PgUp / Backspace", "Previous image"),
     ("Home", "First image"),
     ("End", "Last image"),
+    ("Mouse wheel", "Next/previous image, if it fits the view"),
     ("C", "Open or close the configuration"),
     ("L", "Show or hide the side panel"),
     ("H", "Switch the side panel between files and history"),
@@ -37,7 +40,7 @@ const KEY_BINDINGS: [(&str, &str); 11] = [
 ];
 
 /// Which file to select, relative to the listed ones.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Move {
     Next,
     Previous,
@@ -102,6 +105,8 @@ pub struct Application {
     /// Give the edit box focus when it's drawn for the first time.
     focus_path_input: bool,
     show_help: bool,
+    /// Wheel movement which hasn't added up to a whole line yet.
+    wheel: f32,
 }
 
 impl Application {
@@ -177,6 +182,7 @@ impl Application {
             path_input: None,
             focus_path_input: false,
             show_help: false,
+            wheel: 0.0,
         };
 
         match path {
@@ -472,7 +478,8 @@ impl Application {
         }
     }
 
-    fn image(&self, ui: &mut egui::Ui, path: &Path) {
+    /// Draws the image; returns moves requested with the mouse wheel.
+    fn image(&mut self, ui: &mut egui::Ui, path: &Path) -> Vec<Move> {
         let view = ui.available_size();
         // One image pixel per screen pixel, also on HiDPI screens.
         let scale = 1.0 / ui.ctx().pixels_per_point();
@@ -481,6 +488,8 @@ impl Application {
             // Limits only images larger than the view, smaller ones are not scaled up.
             image = image.max_size(view);
         }
+
+        let mut moves = Vec::new();
 
         egui::ScrollArea::both()
             .id_salt(path)
@@ -492,8 +501,16 @@ impl Application {
                 let (area, _) = ui.allocate_exact_size(size.max(view), egui::Sense::hover());
                 ui.put(egui::Rect::from_center_size(area.center(), size), image);
 
-                let draggable = size.x > view.x || size.y > view.y;
-                if draggable && ui.rect_contains_pointer(ui.clip_rect()) {
+                let draggable = overflows(size, view);
+                let hovered = ui.rect_contains_pointer(ui.clip_rect());
+                // Otherwise the wheel scrolls the image.
+                if !draggable && hovered {
+                    for lines in ui.input(|i| wheel_lines(&i.events)) {
+                        moves.extend(wheel_move(&mut self.wheel, lines));
+                    }
+                }
+
+                if draggable && hovered {
                     let cursor = if ui.input(|i| i.pointer.primary_down()) {
                         egui::CursorIcon::Grabbing
                     } else {
@@ -502,6 +519,8 @@ impl Application {
                     ui.ctx().set_cursor_icon(cursor);
                 }
             });
+
+        moves
     }
 
     fn history(&mut self, ui: &mut egui::Ui) {
@@ -630,6 +649,53 @@ fn moved_index(current: Option<usize>, count: usize, step: Move) -> Option<usize
         (Move::Next, Some(index)) => (index + 1).min(last),
         (Move::Previous, Some(index)) => index.saturating_sub(1),
     })
+}
+
+/// Whether an image of this size needs scrolling. Scaling to the view can exceed
+/// it by a rounding error, so differences below half a point don't count.
+fn overflows(size: egui::Vec2, view: egui::Vec2) -> bool {
+    size.x > view.x + 0.5 || size.y > view.y + 0.5
+}
+
+/// Vertical movements of the mouse wheel, in lines; positive is upwards.
+fn wheel_lines(events: &[egui::Event]) -> Vec<f32> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            // Ctrl + wheel means zooming.
+            egui::Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+                ..
+            } if !modifiers.command => Some(match unit {
+                egui::MouseWheelUnit::Point => delta.y / POINTS_PER_LINE,
+                egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => delta.y,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Adds up wheel movements; a whole line gives one move.
+fn wheel_move(total: &mut f32, lines: f32) -> Option<Move> {
+    // Changing direction starts over.
+    if *total * lines < 0.0 {
+        *total = 0.0;
+    }
+    *total += lines;
+
+    if total.abs() < 1.0 {
+        return None;
+    }
+    let step = if *total < 0.0 {
+        Move::Next
+    } else {
+        Move::Previous
+    };
+    *total = 0.0;
+
+    Some(step)
 }
 
 /// Scroll offset which puts the row in the middle of the view, as far as the list allows.
@@ -769,18 +835,25 @@ impl eframe::App for Application {
             self.check_image(ui.ctx());
         }
 
+        let mut moves = Vec::new();
+
         egui::CentralPanel::default().show(ui, |ui| {
             if ui.rect_contains_pointer(ui.max_rect()) {
                 self.hovered = Some(Area::Files);
             }
 
-            match &self.path {
-                Some(path) => self.image(ui, path),
+            match self.path.clone() {
+                Some(path) => moves = self.image(ui, &path),
                 None => {
                     ui.centered_and_justified(|ui| ui.label("No image selected"));
                 }
             }
         });
+
+        for step in moves {
+            self.move_selection(step);
+            ui.ctx().request_repaint();
+        }
 
         if let Some(area) = self.hovered
             && previous != Some(area)
@@ -819,6 +892,34 @@ mod test {
         assert_eq!(moved_index(Some(1), 3, Move::First), Some(0));
         assert_eq!(moved_index(Some(1), 3, Move::Last), Some(2));
         assert_eq!(moved_index(None, 0, Move::Last), None);
+    }
+
+    #[test]
+    fn wheel() {
+        let mut total = 0.0;
+        assert_eq!(wheel_move(&mut total, -1.0), Some(Move::Next));
+        assert_eq!(wheel_move(&mut total, 3.0), Some(Move::Previous));
+        assert_eq!(wheel_move(&mut total, -0.5), None);
+        assert_eq!(wheel_move(&mut total, -0.5), Some(Move::Next));
+        assert_eq!(wheel_move(&mut total, -0.75), None);
+        assert_eq!(wheel_move(&mut total, 0.5), None);
+    }
+
+    #[test]
+    fn scaled_images_fit() {
+        let view = egui::vec2(1029.0, 757.0);
+        for width in (800..6000).step_by(7) {
+            for height in (600..4000).step_by(11) {
+                let size = egui::ImageSize {
+                    maintain_aspect_ratio: true,
+                    max_size: view,
+                    fit: egui::ImageFit::Original { scale: 1.0 },
+                }
+                .calc_size(view, egui::vec2(width as f32, height as f32));
+                assert!(!overflows(size, view), "{width}x{height}");
+            }
+        }
+        assert!(overflows(view + egui::vec2(1.0, 0.0), view));
     }
 
     #[test]
