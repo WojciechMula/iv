@@ -1,3 +1,5 @@
+use crate::image_cache;
+use crate::image_cache::ImageCache;
 use egui::Key;
 use log::error;
 use std::collections::HashMap;
@@ -19,6 +21,10 @@ const HISTORY_KEY: &str = "history";
 const HISTORY_LIMIT: usize = 100;
 /// Touchpads report points instead of lines; this many make one line.
 const POINTS_PER_LINE: f32 = 50.0;
+const CACHE_LIMIT_KEY: &str = "cache_limit_mb";
+const DEFAULT_CACHE_LIMIT_MB: usize = 512;
+const CACHE_LIMIT_RANGE: RangeInclusive<usize> = 0..=16384;
+const MEGABYTE: usize = 1024 * 1024;
 const DEFAULT_DIRECTORY_ROWS: usize = 10;
 const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
 const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif";
@@ -110,6 +116,9 @@ pub struct Application {
     wheel: f32,
     /// Scroll position of full size images, shared by all of them.
     scroll_offset: egui::Vec2,
+    cache: ImageCache,
+    /// Memory allowed for images, in megabytes.
+    cache_limit_mb: usize,
 }
 
 impl Application {
@@ -164,6 +173,13 @@ impl Application {
             .unwrap_or_default();
         remember_directory(&mut history, &dir);
 
+        let cache_limit_mb = cc
+            .storage
+            .and_then(|storage| storage.get_string(CACHE_LIMIT_KEY))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_CACHE_LIMIT_MB)
+            .min(*CACHE_LIMIT_RANGE.end());
+
         let mut app = Self {
             path: None,
             current_dir: dir,
@@ -187,6 +203,8 @@ impl Application {
             show_help: false,
             wheel: 0.0,
             scroll_offset: egui::Vec2::ZERO,
+            cache: ImageCache::default(),
+            cache_limit_mb,
         };
 
         match path {
@@ -383,7 +401,7 @@ impl Application {
             .insert(path.clone(), stamp)
             .is_some_and(|old| old != stamp)
         {
-            ctx.forget_image(&image_uri(path));
+            image_cache::forget(ctx, &image_uri(path));
         }
     }
 
@@ -585,6 +603,12 @@ impl Application {
             ui.label("Directory list height (rows):");
             ui.add(egui::DragValue::new(&mut self.directory_rows).range(DIRECTORY_ROWS_RANGE));
         });
+        ui.horizontal(|ui| {
+            ui.label("Image cache limit (MB):");
+            ui.add(egui::DragValue::new(&mut self.cache_limit_mb).range(CACHE_LIMIT_RANGE));
+        });
+        let in_use = image_cache::byte_size(ui.ctx()) / MEGABYTE;
+        ui.label(format!("In use: {in_use} MB"));
         ui.separator();
 
         if ui.button("Close").clicked() {
@@ -839,12 +863,18 @@ impl eframe::App for Application {
         storage.set_string(EXTENSIONS_KEY, self.extensions.clone());
         storage.set_string(ORIGINAL_SIZE_KEY, self.original_size.to_string());
         storage.set_string(DIRECTORY_ROWS_KEY, self.directory_rows.to_string());
+        storage.set_string(CACHE_LIMIT_KEY, self.cache_limit_mb.to_string());
         eframe::set_value(storage, SELECTED_KEY, &self.selected);
         eframe::set_value(storage, HISTORY_KEY, &self.history);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let previous = self.hovered.take();
+
+        if let Some(path) = &self.path {
+            self.cache.used(image_uri(path));
+        }
+        self.cache.trim(ui.ctx(), self.cache_limit_mb * MEGABYTE);
 
         if self.show_help {
             self.help(ui.ctx());
