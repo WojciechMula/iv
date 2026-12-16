@@ -1,5 +1,4 @@
 use egui::Key;
-use egui::ViewportCommand;
 use log::error;
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -595,10 +594,6 @@ impl eframe::App for Application {
         // Letters typed into a text field are not shortcuts.
         if ctx.egui_wants_keyboard_input() {
             return;
-        }
-
-        if ctx.input(|i| i.key_pressed(Key::Q)) {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
 
         if ctx.input(|i| i.key_pressed(Key::C)) {
