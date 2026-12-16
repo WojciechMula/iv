@@ -108,6 +108,8 @@ pub struct Application {
     show_help: bool,
     /// Wheel movement which hasn't added up to a whole line yet.
     wheel: f32,
+    /// Scroll position of full size images, shared by all of them.
+    scroll_offset: egui::Vec2,
 }
 
 impl Application {
@@ -184,6 +186,7 @@ impl Application {
             focus_path_input: false,
             show_help: false,
             wheel: 0.0,
+            scroll_offset: egui::Vec2::ZERO,
         };
 
         match path {
@@ -492,34 +495,49 @@ impl Application {
 
         let mut moves = Vec::new();
 
-        egui::ScrollArea::both()
-            .id_salt(path)
+        let mut scroll_area = egui::ScrollArea::both()
+            // The fitted view must not share the state of the full size one.
+            .id_salt(("image", self.original_size))
             .auto_shrink(false)
             // Also drag with the mouse, by default it's only for touch screens.
-            .scroll_source(egui::scroll_area::ScrollSource::ALL)
-            .show(ui, |ui| {
-                let size = image.load_and_calc_size(ui, view).unwrap_or(view);
-                let (area, _) = ui.allocate_exact_size(size.max(view), egui::Sense::hover());
-                ui.put(egui::Rect::from_center_size(area.center(), size), image);
+            .scroll_source(egui::scroll_area::ScrollSource::ALL);
+        let stored = self.scroll_offset;
+        if self.original_size {
+            scroll_area = scroll_area.scroll_offset(stored);
+        }
 
-                let draggable = overflows(size, view);
-                let hovered = ui.rect_contains_pointer(ui.clip_rect());
-                // Otherwise the wheel scrolls the image.
-                if !draggable && hovered {
-                    for lines in ui.input(|i| wheel_lines(&i.events)) {
-                        moves.extend(wheel_move(&mut self.wheel, lines));
-                    }
-                }
+        let output = scroll_area.show(ui, |ui| {
+            let size = image.load_and_calc_size(ui, view).unwrap_or(view);
+            let (area, _) = ui.allocate_exact_size(size.max(view), egui::Sense::hover());
+            ui.put(egui::Rect::from_center_size(area.center(), size), image);
 
-                if draggable && hovered {
-                    let cursor = if ui.input(|i| i.pointer.primary_down()) {
-                        egui::CursorIcon::Grabbing
-                    } else {
-                        egui::CursorIcon::Grab
-                    };
-                    ui.ctx().set_cursor_icon(cursor);
+            let draggable = overflows(size, view);
+            let hovered = ui.rect_contains_pointer(ui.clip_rect());
+            // Otherwise the wheel scrolls the image.
+            if !draggable && hovered {
+                for lines in ui.input(|i| wheel_lines(&i.events)) {
+                    moves.extend(wheel_move(&mut self.wheel, lines));
                 }
-            });
+            }
+
+            if draggable && hovered {
+                let cursor = if ui.input(|i| i.pointer.primary_down()) {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                };
+                ui.ctx().set_cursor_icon(cursor);
+            }
+        });
+
+        if self.original_size {
+            let max = (output.content_size - output.inner_rect.size()).max(egui::Vec2::ZERO);
+            let shown = output.state.clamped_offset();
+            self.scroll_offset = egui::vec2(
+                kept_offset(stored.x, shown.x, max.x),
+                kept_offset(stored.y, shown.y, max.y),
+            );
+        }
 
         moves
     }
@@ -599,6 +617,17 @@ fn listable_ancestor(dir: &Path) -> Option<PathBuf> {
         .skip(1)
         .find(|dir| std::fs::read_dir(dir).is_ok())
         .map(Path::to_path_buf)
+}
+
+/// The offset to remember along one axis. An image too small for the stored offset
+/// shows it clamped to `max`, which keeps the stored one; any other change comes
+/// from the user.
+fn kept_offset(stored: f32, shown: f32, max: f32) -> f32 {
+    if (shown - stored.min(max)).abs() < 0.5 {
+        stored
+    } else {
+        shown
+    }
 }
 
 /// Widgets added inside fill the whole width, with text aligned to the left.
@@ -933,6 +962,17 @@ mod test {
             }
         }
         assert!(overflows(view + egui::vec2(1.0, 0.0), view));
+    }
+
+    #[test]
+    fn shared_scroll_offset() {
+        // A smaller image clamps the offset, which is still remembered.
+        assert_eq!(kept_offset(300.0, 100.0, 100.0), 300.0);
+        assert_eq!(kept_offset(300.0, 0.0, 0.0), 300.0);
+        assert_eq!(kept_offset(300.0, 300.0, 500.0), 300.0);
+        // The user scrolled.
+        assert_eq!(kept_offset(300.0, 320.0, 500.0), 320.0);
+        assert_eq!(kept_offset(300.0, 80.0, 100.0), 80.0);
     }
 
     #[test]
