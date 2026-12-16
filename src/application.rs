@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 const SHOW_DOTTED_KEY: &str = "show_dotted";
 const EXTENSIONS_KEY: &str = "extensions";
+const ORIGINAL_SIZE_KEY: &str = "original_size";
 const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif";
 
 pub struct Application {
@@ -17,6 +18,8 @@ pub struct Application {
     show_dotted: bool,
     /// Extensions as typed by the user, see `parse_extensions`.
     extensions: String,
+    /// Show images pixel for pixel instead of scaling them down to the view.
+    original_size: bool,
 }
 
 impl Application {
@@ -48,6 +51,11 @@ impl Application {
             .and_then(|storage| storage.get_string(EXTENSIONS_KEY))
             .unwrap_or_else(|| DEFAULT_EXTENSIONS.to_owned());
 
+        let original_size = cc
+            .storage
+            .and_then(|storage| storage.get_string(ORIGINAL_SIZE_KEY))
+            .is_some_and(|value| value == "true");
+
         Self {
             path,
             files,
@@ -55,6 +63,7 @@ impl Application {
             show_config: false,
             show_dotted,
             extensions,
+            original_size,
         }
     }
 
@@ -84,6 +93,27 @@ impl Application {
                 }
             },
         );
+    }
+
+    fn image(&self, ui: &mut egui::Ui, path: &Path) {
+        let view = ui.available_size();
+        // One image pixel per screen pixel, also on HiDPI screens.
+        let scale = 1.0 / ui.ctx().pixels_per_point();
+        let mut image =
+            egui::Image::new(format!("file://{}", path.display())).fit_to_original_size(scale);
+        if !self.original_size {
+            // Limits only images larger than the view, smaller ones are not scaled up.
+            image = image.max_size(view);
+        }
+
+        egui::ScrollArea::both()
+            .id_salt(path)
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                let size = image.load_and_calc_size(ui, view).unwrap_or(view);
+                let (area, _) = ui.allocate_exact_size(size.max(view), egui::Sense::hover());
+                ui.put(egui::Rect::from_center_size(area.center(), size), image);
+            });
     }
 
     fn config(&mut self, ui: &mut egui::Ui) {
@@ -155,14 +185,21 @@ impl eframe::App for Application {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.show_config = false;
             }
-        } else if ctx.input(|i| i.key_pressed(Key::L)) {
-            self.show_files = !self.show_files;
+        } else {
+            if ctx.input(|i| i.key_pressed(Key::L)) {
+                self.show_files = !self.show_files;
+            }
+
+            if ctx.input(|i| i.key_pressed(Key::S)) {
+                self.original_size = !self.original_size;
+            }
         }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(SHOW_DOTTED_KEY, self.show_dotted.to_string());
         storage.set_string(EXTENSIONS_KEY, self.extensions.clone());
+        storage.set_string(ORIGINAL_SIZE_KEY, self.original_size.to_string());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -178,16 +215,11 @@ impl eframe::App for Application {
                 .show(ui, |ui| self.file_list(ui));
         }
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.centered_and_justified(|ui| match &self.path {
-                Some(path) => {
-                    let uri = format!("file://{}", path.display());
-                    ui.add(egui::Image::new(uri).shrink_to_fit());
-                }
-                None => {
-                    ui.label("No image selected");
-                }
-            });
+        egui::CentralPanel::default().show(ui, |ui| match &self.path {
+            Some(path) => self.image(ui, path),
+            None => {
+                ui.centered_and_justified(|ui| ui.label("No image selected"));
+            }
         });
     }
 }
