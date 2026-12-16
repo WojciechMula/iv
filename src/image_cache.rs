@@ -35,7 +35,8 @@ impl ImageCache {
 pub fn prefetch(ctx: &egui::Context, uri: &str) -> bool {
     // Animated images are displayed one frame at a time.
     let first_frame;
-    let uri = if uri.to_lowercase().ends_with(".gif") {
+    let lowercase = uri.to_lowercase();
+    let uri = if lowercase.ends_with(".gif") || lowercase.ends_with(".webp") {
         first_frame = format!("{uri}#0");
         &first_frame
     } else {
@@ -179,6 +180,37 @@ mod test {
         });
         assert!(ready);
         assert!(byte_size(&ctx) > 2 * 100 * 100 * 4);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn webp_is_prefetched_as_displayed() {
+        let dir = test_dir("webp");
+        let ctx = context();
+        image::RgbImage::new(100, 100)
+            .save(dir.join("a.WebP"))
+            .unwrap();
+        let uri = uri(&dir, "a.WebP");
+
+        let ready = (0..1000).any(|_| {
+            let mut ready = false;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ready = prefetch(ui.ctx(), &uri);
+            });
+            output.textures_delta.clear();
+            std::thread::sleep(Duration::from_millis(5));
+            ready
+        });
+        assert!(ready);
+        let prefetched = byte_size(&ctx);
+
+        // Displaying it takes no more memory: nothing is decoded again.
+        load(&ctx, &format!("{uri}#0"));
+        assert_eq!(byte_size(&ctx), prefetched);
+
+        forget(&ctx, &uri);
+        assert_eq!(byte_size(&ctx), 0);
 
         std::fs::remove_dir_all(dir).unwrap();
     }

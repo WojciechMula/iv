@@ -36,7 +36,7 @@ const SKIP_EMPTY_KEY: &str = "skip_empty";
 const MAX_SKIPPED: usize = 64;
 const DEFAULT_DIRECTORY_ROWS: usize = 10;
 const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
-const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif, cr3";
+const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif, webp, cr3";
 
 /// Keys listed in the help window; keep in sync with the handling of input.
 const KEY_BINDINGS: [(&str, &str); 15] = [
