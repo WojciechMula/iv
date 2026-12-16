@@ -22,14 +22,40 @@ const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
 const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif";
 
 /// Keys listed in the help window; keep in sync with the handling of input.
-const KEY_BINDINGS: [(&str, &str); 7] = [
+const KEY_BINDINGS: [(&str, &str); 11] = [
     ("F1", "Show or close this help"),
+    ("Down / Right / PgDown / Space", "Next image"),
+    ("Up / Left / PgUp / Backspace", "Previous image"),
+    ("Home", "First image"),
+    ("End", "Last image"),
     ("C", "Open or close the configuration"),
     ("L", "Show or hide the side panel"),
     ("H", "Switch the side panel between files and history"),
     ("S", "Switch between scaled to view and original size"),
     ("Enter", "Go to the typed directory"),
     ("Esc", "Close help, configuration, history or path edit box"),
+];
+
+/// Which file to select, relative to the listed ones.
+#[derive(Clone, Copy)]
+enum Move {
+    Next,
+    Previous,
+    First,
+    Last,
+}
+
+const MOVE_KEYS: [(Key, Move); 10] = [
+    (Key::ArrowDown, Move::Next),
+    (Key::ArrowRight, Move::Next),
+    (Key::PageDown, Move::Next),
+    (Key::Space, Move::Next),
+    (Key::ArrowUp, Move::Previous),
+    (Key::ArrowLeft, Move::Previous),
+    (Key::PageUp, Move::Previous),
+    (Key::Backspace, Move::Previous),
+    (Key::Home, Move::First),
+    (Key::End, Move::Last),
 ];
 
 /// Parts of the window which refresh their contents when the cursor enters them.
@@ -173,15 +199,35 @@ impl Application {
         self.path = Some(path);
     }
 
-    /// Selects the file last selected in the current directory, or the first one.
-    fn restore_selection(&mut self) {
+    /// Files which pass the filters, in the order of the list.
+    fn visible_files(&self) -> Vec<&PathBuf> {
         let extensions = parse_extensions(&self.extensions);
-        let visible = self
-            .files
+
+        self.files
             .iter()
             .filter(|path| self.show_dotted || !is_dotted(path))
-            .filter(|path| has_extension(path, &extensions));
+            .filter(|path| has_extension(path, &extensions))
+            .collect()
+    }
+
+    fn move_selection(&mut self, step: Move) {
+        let files = self.visible_files();
+        let current = files
+            .iter()
+            .position(|&path| self.path.as_ref() == Some(path));
+        let Some(index) = moved_index(current, files.len(), step) else {
+            return;
+        };
+
+        let path = files[index].clone();
+        self.select(path);
+        self.scroll_to_selected = true;
+    }
+
+    /// Selects the file last selected in the current directory, or the first one.
+    fn restore_selection(&mut self) {
         let remembered = self.selected.get(&self.current_dir);
+        let visible = self.visible_files().into_iter();
 
         self.path = pick_file(visible, remembered.map(OsString::as_os_str)).cloned();
         self.scroll_to_selected = self.path.is_some();
@@ -384,13 +430,7 @@ impl Application {
 
     fn file_list(&mut self, ui: &mut egui::Ui) {
         let scroll = std::mem::take(&mut self.scroll_to_selected);
-        let extensions = parse_extensions(&self.extensions);
-        let files: Vec<&PathBuf> = self
-            .files
-            .iter()
-            .filter(|path| self.show_dotted || !is_dotted(path))
-            .filter(|path| has_extension(path, &extensions))
-            .collect();
+        let files = self.visible_files();
         let height = ui.spacing().interact_size.y;
 
         let mut clicked = None;
@@ -580,6 +620,18 @@ fn pick_file<'a>(
         .or_else(|| files.clone().next())
 }
 
+/// Index of the file to select, `None` if the list is empty. Stops at both ends.
+fn moved_index(current: Option<usize>, count: usize, step: Move) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+
+    Some(match (step, current) {
+        (Move::First, _) | (Move::Next, None) => 0,
+        (Move::Last, _) | (Move::Previous, None) => last,
+        (Move::Next, Some(index)) => (index + 1).min(last),
+        (Move::Previous, Some(index)) => index.saturating_sub(1),
+    })
+}
+
 /// Scroll offset which puts the row in the middle of the view, as far as the list allows.
 fn centered_offset(index: usize, count: usize, row: f32, view: f32) -> f32 {
     let max = (count as f32 * row - view).max(0.0);
@@ -660,6 +712,12 @@ impl eframe::App for Application {
 
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.show_history = false;
+            }
+
+            for (key, step) in MOVE_KEYS {
+                if ctx.input(|i| i.key_pressed(key)) {
+                    self.move_selection(step);
+                }
             }
 
             if ctx.input(|i| i.key_pressed(Key::S)) {
@@ -749,6 +807,18 @@ mod test {
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(listable_ancestor(&deep), Some(std::env::temp_dir()));
         assert_eq!(listable_ancestor(Path::new("/")), None);
+    }
+
+    #[test]
+    fn moving_selection() {
+        assert_eq!(moved_index(Some(1), 3, Move::Next), Some(2));
+        assert_eq!(moved_index(Some(2), 3, Move::Next), Some(2));
+        assert_eq!(moved_index(Some(0), 3, Move::Previous), Some(0));
+        assert_eq!(moved_index(None, 3, Move::Next), Some(0));
+        assert_eq!(moved_index(None, 3, Move::Previous), Some(2));
+        assert_eq!(moved_index(Some(1), 3, Move::First), Some(0));
+        assert_eq!(moved_index(Some(1), 3, Move::Last), Some(2));
+        assert_eq!(moved_index(None, 0, Move::Last), None);
     }
 
     #[test]
