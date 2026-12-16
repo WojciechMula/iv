@@ -14,6 +14,8 @@ const EXTENSIONS_KEY: &str = "extensions";
 const ORIGINAL_SIZE_KEY: &str = "original_size";
 const DIRECTORY_ROWS_KEY: &str = "directory_rows";
 const SELECTED_KEY: &str = "selected";
+const HISTORY_KEY: &str = "history";
+const HISTORY_LIMIT: usize = 100;
 const DEFAULT_DIRECTORY_ROWS: usize = 10;
 const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
 const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif";
@@ -25,6 +27,8 @@ pub struct Application {
     files: Vec<PathBuf>,
     show_files: bool,
     show_config: bool,
+    /// The side panel shows the history instead of directories and files.
+    show_history: bool,
     show_dotted: bool,
     /// Extensions as typed by the user, see `parse_extensions`.
     extensions: String,
@@ -36,6 +40,8 @@ pub struct Application {
     selected: HashMap<PathBuf, OsString>,
     /// Bring the selected file into view when the file list is drawn next.
     scroll_to_selected: bool,
+    /// Visited directories, the most recent first.
+    history: Vec<PathBuf>,
 }
 
 impl Application {
@@ -84,6 +90,12 @@ impl Application {
             .and_then(|storage| eframe::get_value(storage, SELECTED_KEY))
             .unwrap_or_default();
 
+        let mut history: Vec<PathBuf> = cc
+            .storage
+            .and_then(|storage| eframe::get_value(storage, HISTORY_KEY))
+            .unwrap_or_default();
+        remember_directory(&mut history, &dir);
+
         let mut app = Self {
             path: None,
             current_dir: dir,
@@ -91,12 +103,14 @@ impl Application {
             files,
             show_files: true,
             show_config: false,
+            show_history: false,
             show_dotted,
             extensions,
             original_size,
             directory_rows,
             selected,
             scroll_to_selected: false,
+            history,
         };
 
         match path {
@@ -137,6 +151,7 @@ impl Application {
     fn change_directory(&mut self, dir: PathBuf) {
         match list_directory(&dir) {
             Ok((directories, files)) => {
+                remember_directory(&mut self.history, &dir);
                 self.current_dir = dir;
                 self.directories = directories;
                 self.files = files;
@@ -272,6 +287,34 @@ impl Application {
             });
     }
 
+    fn history(&mut self, ui: &mut egui::Ui) {
+        ui.strong("History");
+        ui.separator();
+
+        let height = ui.spacing().interact_size.y;
+        let mut clicked = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("history")
+            .auto_shrink(false)
+            .show_rows(ui, height, self.history.len(), |ui, rows| {
+                for dir in &self.history[rows] {
+                    let selected = *dir == self.current_dir;
+                    let name = dir.display().to_string();
+                    let button = egui::Button::selectable(selected, name).truncate();
+
+                    if ui.add(button).clicked() {
+                        clicked = Some(dir.clone());
+                    }
+                }
+            });
+
+        if let Some(dir) = clicked {
+            self.change_directory(dir);
+            self.show_history = false;
+        }
+    }
+
     fn config(&mut self, ui: &mut egui::Ui) {
         ui.heading("Configuration");
         ui.separator();
@@ -291,6 +334,13 @@ impl Application {
             self.show_config = false;
         }
     }
+}
+
+/// Moves the directory to the front of the history, without duplicates.
+fn remember_directory(history: &mut Vec<PathBuf>, dir: &Path) {
+    history.retain(|path| path != dir);
+    history.insert(0, dir.to_owned());
+    history.truncate(HISTORY_LIMIT);
 }
 
 /// Returns the file with the given name; if there's no such file, the first one.
@@ -372,6 +422,16 @@ impl eframe::App for Application {
                 self.show_files = !self.show_files;
             }
 
+            if ctx.input(|i| i.key_pressed(Key::H)) {
+                // A closed panel opens with the history.
+                self.show_history = !(self.show_files && self.show_history);
+                self.show_files = true;
+            }
+
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.show_history = false;
+            }
+
             if ctx.input(|i| i.key_pressed(Key::S)) {
                 self.original_size = !self.original_size;
             }
@@ -384,6 +444,7 @@ impl eframe::App for Application {
         storage.set_string(ORIGINAL_SIZE_KEY, self.original_size.to_string());
         storage.set_string(DIRECTORY_ROWS_KEY, self.directory_rows.to_string());
         eframe::set_value(storage, SELECTED_KEY, &self.selected);
+        eframe::set_value(storage, HISTORY_KEY, &self.history);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -397,6 +458,11 @@ impl eframe::App for Application {
                 .resizable(true)
                 .default_size(250.0)
                 .show(ui, |ui| {
+                    if self.show_history {
+                        self.history(ui);
+                        return;
+                    }
+
                     let current = self.current_dir.display().to_string();
                     ui.add(egui::Label::new(egui::RichText::new(current).strong()).truncate());
                     ui.separator();
@@ -418,6 +484,21 @@ impl eframe::App for Application {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn directory_history() {
+        let mut history = Vec::new();
+        for dir in ["/a", "/b", "/a"] {
+            remember_directory(&mut history, Path::new(dir));
+        }
+        assert_eq!(history, [Path::new("/a"), Path::new("/b")]);
+
+        for i in 0..2 * HISTORY_LIMIT {
+            remember_directory(&mut history, Path::new(&format!("/{i}")));
+        }
+        assert_eq!(history.len(), HISTORY_LIMIT);
+        assert_eq!(history[0], Path::new("/199"));
+    }
 
     #[test]
     fn picking_file() {
