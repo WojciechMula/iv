@@ -1,6 +1,9 @@
 use egui::Key;
 use egui::ViewportCommand;
 use log::error;
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::io;
 use std::ops::RangeInclusive;
 use std::path::Path;
@@ -10,6 +13,7 @@ const SHOW_DOTTED_KEY: &str = "show_dotted";
 const EXTENSIONS_KEY: &str = "extensions";
 const ORIGINAL_SIZE_KEY: &str = "original_size";
 const DIRECTORY_ROWS_KEY: &str = "directory_rows";
+const SELECTED_KEY: &str = "selected";
 const DEFAULT_DIRECTORY_ROWS: usize = 10;
 const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
 const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif";
@@ -28,6 +32,10 @@ pub struct Application {
     original_size: bool,
     /// Height of the directory list, in rows.
     directory_rows: usize,
+    /// Name of the last selected file of each visited directory.
+    selected: HashMap<PathBuf, OsString>,
+    /// Bring the selected file into view when the file list is drawn next.
+    scroll_to_selected: bool,
 }
 
 impl Application {
@@ -71,8 +79,13 @@ impl Application {
             .unwrap_or(DEFAULT_DIRECTORY_ROWS)
             .clamp(*DIRECTORY_ROWS_RANGE.start(), *DIRECTORY_ROWS_RANGE.end());
 
-        Self {
-            path,
+        let selected = cc
+            .storage
+            .and_then(|storage| eframe::get_value(storage, SELECTED_KEY))
+            .unwrap_or_default();
+
+        let mut app = Self {
+            path: None,
             current_dir: dir,
             directories,
             files,
@@ -82,7 +95,42 @@ impl Application {
             extensions,
             original_size,
             directory_rows,
+            selected,
+            scroll_to_selected: false,
+        };
+
+        match path {
+            Some(path) => {
+                app.select(path);
+                app.scroll_to_selected = true;
+            }
+            None => app.restore_selection(),
         }
+
+        app
+    }
+
+    /// Shows the file and remembers it for the current directory.
+    fn select(&mut self, path: PathBuf) {
+        if let Some(name) = path.file_name() {
+            self.selected
+                .insert(self.current_dir.clone(), name.to_owned());
+        }
+        self.path = Some(path);
+    }
+
+    /// Selects the file last selected in the current directory, or the first one.
+    fn restore_selection(&mut self) {
+        let extensions = parse_extensions(&self.extensions);
+        let visible = self
+            .files
+            .iter()
+            .filter(|path| self.show_dotted || !is_dotted(path))
+            .filter(|path| has_extension(path, &extensions));
+        let remembered = self.selected.get(&self.current_dir);
+
+        self.path = pick_file(visible, remembered.map(OsString::as_os_str)).cloned();
+        self.scroll_to_selected = self.path.is_some();
     }
 
     /// Lists another directory; on error the current one is kept.
@@ -92,7 +140,7 @@ impl Application {
                 self.current_dir = dir;
                 self.directories = directories;
                 self.files = files;
-                self.path = None;
+                self.restore_selection();
             }
             Err(err) => error!("Can't list '{}': {err}", dir.display()),
         }
@@ -146,6 +194,7 @@ impl Application {
     }
 
     fn file_list(&mut self, ui: &mut egui::Ui) {
+        let scroll = std::mem::take(&mut self.scroll_to_selected);
         let extensions = parse_extensions(&self.extensions);
         let files: Vec<&PathBuf> = self
             .files
@@ -155,20 +204,39 @@ impl Application {
             .collect();
         let height = ui.spacing().interact_size.y;
 
-        egui::ScrollArea::vertical()
-            .id_salt(("files", &self.current_dir))
-            .auto_shrink(false)
-            .show_rows(ui, height, files.len(), |ui, rows| {
-                for &path in &files[rows] {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    let selected = self.path.as_ref() == Some(path);
-                    let button = egui::Button::selectable(selected, name).truncate();
+        let mut clicked = None;
 
-                    if ui.add(button).clicked() {
-                        self.path = Some(path.clone());
-                    }
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt(("files", &self.current_dir))
+            .auto_shrink(false);
+
+        if scroll {
+            let index = files
+                .iter()
+                .position(|&path| self.path.as_ref() == Some(path));
+            if let Some(index) = index {
+                let row = height + ui.spacing().item_spacing.y;
+                let view = ui.available_height();
+                let offset = centered_offset(index, files.len(), row, view);
+                area = area.vertical_scroll_offset(offset);
+            }
+        }
+
+        area.show_rows(ui, height, files.len(), |ui, rows| {
+            for &path in &files[rows] {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let selected = self.path.as_ref() == Some(path);
+                let button = egui::Button::selectable(selected, name).truncate();
+
+                if ui.add(button).clicked() {
+                    clicked = Some(path.clone());
                 }
-            });
+            }
+        });
+
+        if let Some(path) = clicked {
+            self.select(path);
+        }
     }
 
     fn image(&self, ui: &mut egui::Ui, path: &Path) {
@@ -211,6 +279,24 @@ impl Application {
             self.show_config = false;
         }
     }
+}
+
+/// Returns the file with the given name; if there's no such file, the first one.
+fn pick_file<'a>(
+    files: impl Iterator<Item = &'a PathBuf> + Clone,
+    name: Option<&OsStr>,
+) -> Option<&'a PathBuf> {
+    files
+        .clone()
+        .find(|path| path.file_name() == name)
+        .or_else(|| files.clone().next())
+}
+
+/// Scroll offset which puts the row in the middle of the view, as far as the list allows.
+fn centered_offset(index: usize, count: usize, row: f32, view: f32) -> f32 {
+    let max = (count as f32 * row - view).max(0.0);
+
+    ((index as f32 + 0.5) * row - view / 2.0).clamp(0.0, max)
 }
 
 fn is_dotted(path: &Path) -> bool {
@@ -285,6 +371,7 @@ impl eframe::App for Application {
         storage.set_string(EXTENSIONS_KEY, self.extensions.clone());
         storage.set_string(ORIGINAL_SIZE_KEY, self.original_size.to_string());
         storage.set_string(DIRECTORY_ROWS_KEY, self.directory_rows.to_string());
+        eframe::set_value(storage, SELECTED_KEY, &self.selected);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -319,6 +406,27 @@ impl eframe::App for Application {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn picking_file() {
+        let files = [PathBuf::from("/d/a.png"), PathBuf::from("/d/b.png")];
+        let pick = |name: Option<&str>| pick_file(files.iter(), name.map(OsStr::new));
+
+        assert_eq!(pick(Some("b.png")), Some(&files[1]));
+        assert_eq!(pick(Some("gone.png")), Some(&files[0]));
+        assert_eq!(pick(None), Some(&files[0]));
+        assert_eq!(pick_file([].iter(), None), None);
+    }
+
+    #[test]
+    fn scroll_offset() {
+        // 100 rows of height 10, 50 visible units.
+        assert_eq!(centered_offset(0, 100, 10.0, 50.0), 0.0);
+        assert_eq!(centered_offset(40, 100, 10.0, 50.0), 380.0);
+        assert_eq!(centered_offset(99, 100, 10.0, 50.0), 950.0);
+        // A list shorter than the view never scrolls.
+        assert_eq!(centered_offset(2, 3, 10.0, 50.0), 0.0);
+    }
 
     #[test]
     fn extensions() {
