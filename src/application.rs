@@ -1,5 +1,8 @@
 use crate::image_cache;
 use crate::image_cache::ImageCache;
+use crate::sort;
+use crate::sort::Details;
+use crate::sort::SortBy;
 use egui::Key;
 use log::error;
 use std::collections::HashMap;
@@ -25,12 +28,14 @@ const CACHE_LIMIT_KEY: &str = "cache_limit_mb";
 const DEFAULT_CACHE_LIMIT_MB: usize = 512;
 const CACHE_LIMIT_RANGE: RangeInclusive<usize> = 0..=16384;
 const MEGABYTE: usize = 1024 * 1024;
+const SORT_BY_KEY: &str = "sort_by";
+const SORT_ASCENDING_KEY: &str = "sort_ascending";
 const DEFAULT_DIRECTORY_ROWS: usize = 10;
 const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
 const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif";
 
 /// Keys listed in the help window; keep in sync with the handling of input.
-const KEY_BINDINGS: [(&str, &str); 13] = [
+const KEY_BINDINGS: [(&str, &str); 15] = [
     ("F1", "Show or close this help"),
     ("Down / Right / PgDown / Space", "Next image"),
     ("Up / Left / PgUp / Backspace", "Previous image"),
@@ -42,6 +47,8 @@ const KEY_BINDINGS: [(&str, &str); 13] = [
     ("H", "Switch the side panel between files and history"),
     ("X", "Fit to window"),
     ("Z", "Original size"),
+    ("S", "Sort by the next criterion"),
+    ("Shift + S", "Switch between ascending and descending order"),
     ("Enter", "Go to the typed directory"),
     ("Esc", "Close help, configuration, history or path edit box"),
 ];
@@ -119,6 +126,10 @@ pub struct Application {
     cache: ImageCache,
     /// Memory allowed for images, in megabytes.
     cache_limit_mb: usize,
+    /// Sizes and dates of the listed files.
+    details: HashMap<PathBuf, Details>,
+    sort_by: SortBy,
+    sort_ascending: bool,
 }
 
 impl Application {
@@ -180,11 +191,21 @@ impl Application {
             .unwrap_or(DEFAULT_CACHE_LIMIT_MB)
             .min(*CACHE_LIMIT_RANGE.end());
 
+        let sort_by = cc
+            .storage
+            .and_then(|storage| storage.get_string(SORT_BY_KEY))
+            .and_then(|value| SortBy::from_label(&value))
+            .unwrap_or_default();
+        let sort_ascending = cc
+            .storage
+            .and_then(|storage| storage.get_string(SORT_ASCENDING_KEY))
+            .is_none_or(|value| value == "true");
+
         let mut app = Self {
             path: None,
             current_dir: dir,
             directories,
-            files,
+            files: Vec::new(),
             show_files: true,
             show_config: false,
             show_history: false,
@@ -205,7 +226,11 @@ impl Application {
             scroll_offset: egui::Vec2::ZERO,
             cache: ImageCache::default(),
             cache_limit_mb,
+            details: HashMap::new(),
+            sort_by,
+            sort_ascending,
         };
+        app.set_files(files);
 
         match path {
             Some(path) => {
@@ -269,11 +294,63 @@ impl Application {
                 self.current_dir = dir;
                 self.path_input = None;
                 self.directories = directories;
-                self.files = files;
+                self.set_files(files);
                 self.restore_selection();
             }
             Err(err) => error!("Can't list '{}': {err}", dir.display()),
         }
+    }
+
+    /// Takes over a new listing of files.
+    fn set_files(&mut self, files: Vec<PathBuf>) {
+        self.details = files
+            .iter()
+            .filter_map(|path| Some((path.clone(), Details::read(path)?)))
+            .collect();
+        self.files = files;
+        self.sort_files();
+    }
+
+    fn sort_files(&mut self) {
+        sort::sort_files(
+            &mut self.files,
+            &self.details,
+            self.sort_by,
+            self.sort_ascending,
+        );
+    }
+
+    fn set_order(&mut self, by: SortBy, ascending: bool) {
+        if (by, ascending) == (self.sort_by, self.sort_ascending) {
+            return;
+        }
+
+        self.sort_by = by;
+        self.sort_ascending = ascending;
+        self.sort_files();
+        // The selected file moved in the list.
+        self.scroll_to_selected = true;
+    }
+
+    fn sort_controls(&mut self, ui: &mut egui::Ui) {
+        let mut by = self.sort_by;
+        let mut ascending = self.sort_ascending;
+
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("sort by")
+                .selected_text(by.label())
+                .show_ui(ui, |ui| {
+                    for option in SortBy::ALL {
+                        ui.selectable_value(&mut by, option, option.label());
+                    }
+                });
+            ui.selectable_value(&mut ascending, true, "⬆")
+                .on_hover_text("Ascending");
+            ui.selectable_value(&mut ascending, false, "⬇")
+                .on_hover_text("Descending");
+        });
+
+        self.set_order(by, ascending);
     }
 
     /// Reads the current directory again, after the cursor entered the area.
@@ -282,7 +359,7 @@ impl Application {
             Ok((directories, files)) => match area {
                 Area::Directories => self.directories = directories,
                 Area::Files => {
-                    self.files = files;
+                    self.set_files(files);
                     let listed = self
                         .path
                         .as_ref()
@@ -482,7 +559,16 @@ impl Application {
                 for &path in &files[rows] {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     let selected = self.path.as_ref() == Some(path);
-                    let button = egui::Button::selectable(selected, name).truncate();
+                    let mut button = egui::Button::selectable(selected, name).truncate();
+                    let details = self.details.get(path);
+                    let column = match self.sort_by {
+                        SortBy::Name | SortBy::Extension => None,
+                        SortBy::Size => details.map(|d| sort::human_size(d.size)),
+                        SortBy::Date => details.and_then(|d| d.modified).map(sort::timestamp),
+                    };
+                    if let Some(column) = column {
+                        button = button.right_text(egui::RichText::new(column).weak());
+                    }
 
                     if ui.add(button).clicked() {
                         clicked = Some(path.clone());
@@ -842,6 +928,15 @@ impl eframe::App for Application {
                 self.show_history = false;
             }
 
+            let (pressed, modifiers) = ctx.input(|i| (i.key_pressed(Key::S), i.modifiers));
+            if pressed && !modifiers.command && !modifiers.alt {
+                if modifiers.shift {
+                    self.set_order(self.sort_by, !self.sort_ascending);
+                } else {
+                    self.set_order(self.sort_by.next(), self.sort_ascending);
+                }
+            }
+
             for (key, step) in MOVE_KEYS {
                 if ctx.input(|i| i.key_pressed(key)) {
                     self.move_selection(step);
@@ -864,6 +959,8 @@ impl eframe::App for Application {
         storage.set_string(ORIGINAL_SIZE_KEY, self.original_size.to_string());
         storage.set_string(DIRECTORY_ROWS_KEY, self.directory_rows.to_string());
         storage.set_string(CACHE_LIMIT_KEY, self.cache_limit_mb.to_string());
+        storage.set_string(SORT_BY_KEY, self.sort_by.label().to_owned());
+        storage.set_string(SORT_ASCENDING_KEY, self.sort_ascending.to_string());
         eframe::set_value(storage, SELECTED_KEY, &self.selected);
         eframe::set_value(storage, HISTORY_KEY, &self.history);
     }
@@ -894,6 +991,9 @@ impl eframe::App for Application {
                         self.history(ui);
                         return;
                     }
+
+                    // Below the lists; added first to reserve the space.
+                    egui::Panel::bottom("sort controls").show(ui, |ui| self.sort_controls(ui));
 
                     self.current_directory(ui);
                     ui.separator();

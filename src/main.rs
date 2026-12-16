@@ -1,6 +1,7 @@
 mod application;
 mod cmdline;
 mod image_cache;
+mod sort;
 
 use application::Application;
 use clap::Parser;
