@@ -397,7 +397,7 @@ impl Application {
             )
             .collect();
         let mut clicked = None;
-        let row_height = ui.text_style_height(&egui::TextStyle::Body);
+        let row_height = ui.spacing().interact_size.y;
         let rows = self.directory_rows as f32;
         // The same height no matter how many directories there are.
         let height = rows * row_height + (rows - 1.0) * ui.spacing().item_spacing.y;
@@ -408,22 +408,20 @@ impl Application {
             .min_scrolled_height(height)
             .auto_shrink(false)
             .show_rows(ui, row_height, directories.len(), |ui, rows| {
-                for &path in &directories[rows] {
-                    let name = if Some(path) == parent {
-                        "..".into()
-                    } else {
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    };
-                    // A label rather than a button, to keep the row height.
-                    let label = egui::Label::new(name)
-                        .truncate()
-                        .selectable(false)
-                        .sense(egui::Sense::click());
+                full_width(ui, |ui| {
+                    for &path in &directories[rows] {
+                        let name = if Some(path) == parent {
+                            "..".into()
+                        } else {
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        };
+                        let button = egui::Button::selectable(false, name).truncate();
 
-                    if ui.add(label).clicked() {
-                        clicked = Some(path.to_path_buf());
+                        if ui.add(button).clicked() {
+                            clicked = Some(path.to_path_buf());
+                        }
                     }
-                }
+                });
             });
 
         if ui.rect_contains_pointer(output.inner_rect) {
@@ -459,15 +457,17 @@ impl Application {
         }
 
         let output = area.show_rows(ui, height, files.len(), |ui, rows| {
-            for &path in &files[rows] {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                let selected = self.path.as_ref() == Some(path);
-                let button = egui::Button::selectable(selected, name).truncate();
+            full_width(ui, |ui| {
+                for &path in &files[rows] {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    let selected = self.path.as_ref() == Some(path);
+                    let button = egui::Button::selectable(selected, name).truncate();
 
-                if ui.add(button).clicked() {
-                    clicked = Some(path.clone());
+                    if ui.add(button).clicked() {
+                        clicked = Some(path.clone());
+                    }
                 }
-            }
+            });
         });
 
         if ui.rect_contains_pointer(output.inner_rect) {
@@ -535,15 +535,17 @@ impl Application {
             .id_salt("history")
             .auto_shrink(false)
             .show_rows(ui, height, self.history.len(), |ui, rows| {
-                for dir in &self.history[rows] {
-                    let selected = *dir == self.current_dir;
-                    let name = dir.display().to_string();
-                    let button = egui::Button::selectable(selected, name).truncate();
+                full_width(ui, |ui| {
+                    for dir in &self.history[rows] {
+                        let selected = *dir == self.current_dir;
+                        let name = dir.display().to_string();
+                        let button = egui::Button::selectable(selected, name).truncate();
 
-                    if ui.add(button).clicked() {
-                        clicked = Some(dir.clone());
+                        if ui.add(button).clicked() {
+                            clicked = Some(dir.clone());
+                        }
                     }
-                }
+                });
             });
 
         if let Some(dir) = clicked {
@@ -597,6 +599,12 @@ fn listable_ancestor(dir: &Path) -> Option<PathBuf> {
         .skip(1)
         .find(|dir| std::fs::read_dir(dir).is_ok())
         .map(Path::to_path_buf)
+}
+
+/// Widgets added inside fill the whole width, with text aligned to the left.
+fn full_width(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let layout = egui::Layout::top_down_justified(egui::Align::LEFT);
+    ui.with_layout(layout, add_contents);
 }
 
 /// Makes an absolute path out of user input; "~" is the home directory,
