@@ -24,7 +24,7 @@ const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
 const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif";
 
 /// Keys listed in the help window; keep in sync with the handling of input.
-const KEY_BINDINGS: [(&str, &str); 12] = [
+const KEY_BINDINGS: [(&str, &str); 13] = [
     ("F1", "Show or close this help"),
     ("Down / Right / PgDown / Space", "Next image"),
     ("Up / Left / PgUp / Backspace", "Previous image"),
@@ -34,7 +34,8 @@ const KEY_BINDINGS: [(&str, &str); 12] = [
     ("C", "Open or close the configuration"),
     ("L", "Show or hide the side panel"),
     ("H", "Switch the side panel between files and history"),
-    ("S", "Switch between scaled to view and original size"),
+    ("X", "Fit to window"),
+    ("Z", "Original size"),
     ("Enter", "Go to the typed directory"),
     ("Esc", "Close help, configuration, history or path edit box"),
 ];
@@ -786,8 +787,12 @@ impl eframe::App for Application {
                 }
             }
 
-            if ctx.input(|i| i.key_pressed(Key::S)) {
-                self.original_size = !self.original_size;
+            if ctx.input(|i| i.key_pressed(Key::X)) {
+                self.original_size = false;
+            }
+
+            if ctx.input(|i| i.key_pressed(Key::Z)) {
+                self.original_size = true;
             }
         }
     }
