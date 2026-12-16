@@ -8,6 +8,7 @@ use std::io;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 const SHOW_DOTTED_KEY: &str = "show_dotted";
 const EXTENSIONS_KEY: &str = "extensions";
@@ -19,6 +20,17 @@ const HISTORY_LIMIT: usize = 100;
 const DEFAULT_DIRECTORY_ROWS: usize = 10;
 const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
 const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif";
+
+/// Parts of the window which refresh their contents when the cursor enters them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Area {
+    Directories,
+    /// The file list and the image.
+    Files,
+}
+
+/// Modification time and size of a file, to detect its changes.
+type Stamp = Option<(SystemTime, u64)>;
 
 pub struct Application {
     path: Option<PathBuf>,
@@ -42,6 +54,12 @@ pub struct Application {
     scroll_to_selected: bool,
     /// Visited directories, the most recent first.
     history: Vec<PathBuf>,
+    /// The area under the cursor.
+    hovered: Option<Area>,
+    /// State of files at the time they were displayed.
+    stamps: HashMap<PathBuf, Stamp>,
+    /// The image whose stamp has been checked already.
+    checked: Option<PathBuf>,
 }
 
 impl Application {
@@ -111,6 +129,9 @@ impl Application {
             selected,
             scroll_to_selected: false,
             history,
+            hovered: None,
+            stamps: HashMap::new(),
+            checked: None,
         };
 
         match path {
@@ -161,6 +182,54 @@ impl Application {
         }
     }
 
+    /// Reads the current directory again, after the cursor entered the area.
+    fn refresh(&mut self, area: Area, ctx: &egui::Context) {
+        match list_directory(&self.current_dir) {
+            Ok((directories, files)) => match area {
+                Area::Directories => self.directories = directories,
+                Area::Files => {
+                    self.files = files;
+                    let listed = self
+                        .path
+                        .as_ref()
+                        .is_some_and(|path| self.files.contains(path));
+                    if !listed {
+                        self.restore_selection();
+                    }
+                    self.check_image(ctx);
+                }
+            },
+            Err(err) if is_gone(&err) => self.recover(),
+            Err(err) => error!("Can't list '{}': {err}", self.current_dir.display()),
+        }
+        ctx.request_repaint();
+    }
+
+    /// Goes to the closest ancestor of the current directory which can be listed.
+    fn recover(&mut self) {
+        match listable_ancestor(&self.current_dir) {
+            Some(dir) => self.change_directory(dir),
+            None => error!("No parent of '{}' left", self.current_dir.display()),
+        }
+    }
+
+    /// Drops the cached image if its file has changed since it was displayed.
+    fn check_image(&mut self, ctx: &egui::Context) {
+        self.checked = self.path.clone();
+        let Some(path) = &self.path else {
+            return;
+        };
+
+        let stamp = stamp(path);
+        if self
+            .stamps
+            .insert(path.clone(), stamp)
+            .is_some_and(|old| old != stamp)
+        {
+            ctx.forget_image(&image_uri(path));
+        }
+    }
+
     fn directory_list(&mut self, ui: &mut egui::Ui) {
         let parent = self.current_dir.parent();
         // The parent comes first and is shown as "..".
@@ -179,7 +248,7 @@ impl Application {
         // The same height no matter how many directories there are.
         let height = rows * row_height + (rows - 1.0) * ui.spacing().item_spacing.y;
 
-        egui::ScrollArea::vertical()
+        let output = egui::ScrollArea::vertical()
             .id_salt(("directories", &self.current_dir))
             .max_height(height)
             .min_scrolled_height(height)
@@ -202,6 +271,10 @@ impl Application {
                     }
                 }
             });
+
+        if ui.rect_contains_pointer(output.inner_rect) {
+            self.hovered = Some(Area::Directories);
+        }
 
         if let Some(dir) = clicked {
             self.change_directory(dir);
@@ -237,7 +310,7 @@ impl Application {
             }
         }
 
-        area.show_rows(ui, height, files.len(), |ui, rows| {
+        let output = area.show_rows(ui, height, files.len(), |ui, rows| {
             for &path in &files[rows] {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 let selected = self.path.as_ref() == Some(path);
@@ -249,6 +322,10 @@ impl Application {
             }
         });
 
+        if ui.rect_contains_pointer(output.inner_rect) {
+            self.hovered = Some(Area::Files);
+        }
+
         if let Some(path) = clicked {
             self.select(path);
         }
@@ -258,8 +335,7 @@ impl Application {
         let view = ui.available_size();
         // One image pixel per screen pixel, also on HiDPI screens.
         let scale = 1.0 / ui.ctx().pixels_per_point();
-        let mut image =
-            egui::Image::new(format!("file://{}", path.display())).fit_to_original_size(scale);
+        let mut image = egui::Image::new(image_uri(path)).fit_to_original_size(scale);
         if !self.original_size {
             // Limits only images larger than the view, smaller ones are not scaled up.
             image = image.max_size(view);
@@ -334,6 +410,32 @@ impl Application {
             self.show_config = false;
         }
     }
+}
+
+fn image_uri(path: &Path) -> String {
+    format!("file://{}", path.display())
+}
+
+fn stamp(path: &Path) -> Stamp {
+    let metadata = std::fs::metadata(path).ok()?;
+
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
+/// Whether the error means that the directory no longer exists.
+fn is_gone(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// Strips components of the path until a directory which can be listed is found.
+fn listable_ancestor(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .skip(1)
+        .find(|dir| std::fs::read_dir(dir).is_ok())
+        .map(Path::to_path_buf)
 }
 
 /// Moves the directory to the front of the history, without duplicates.
@@ -448,6 +550,8 @@ impl eframe::App for Application {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let previous = self.hovered.take();
+
         if self.show_config {
             egui::CentralPanel::default().show(ui, |ui| self.config(ui));
             return;
@@ -472,18 +576,49 @@ impl eframe::App for Application {
                 });
         }
 
-        egui::CentralPanel::default().show(ui, |ui| match &self.path {
-            Some(path) => self.image(ui, path),
-            None => {
-                ui.centered_and_justified(|ui| ui.label("No image selected"));
+        if self.checked != self.path {
+            self.check_image(ui.ctx());
+        }
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            if ui.rect_contains_pointer(ui.max_rect()) {
+                self.hovered = Some(Area::Files);
+            }
+
+            match &self.path {
+                Some(path) => self.image(ui, path),
+                None => {
+                    ui.centered_and_justified(|ui| ui.label("No image selected"));
+                }
             }
         });
+
+        if let Some(area) = self.hovered
+            && previous != Some(area)
+        {
+            self.refresh(area, ui.ctx());
+        }
     }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn recovery() {
+        let root = std::env::temp_dir().join(format!("iv-test-{}", std::process::id()));
+        let deep = root.join("favorite/temporary");
+        std::fs::create_dir_all(&deep).unwrap();
+
+        std::fs::remove_dir(&deep).unwrap();
+        assert!(is_gone(&list_directory(&deep).unwrap_err()));
+        assert_eq!(listable_ancestor(&deep), Some(root.join("favorite")));
+
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(listable_ancestor(&deep), Some(std::env::temp_dir()));
+        assert_eq!(listable_ancestor(Path::new("/")), None);
+    }
 
     #[test]
     fn directory_history() {
