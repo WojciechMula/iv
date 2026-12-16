@@ -1,5 +1,6 @@
 mod application;
 mod cmdline;
+mod cr3;
 mod image_cache;
 mod sort;
 

@@ -1,3 +1,4 @@
+use crate::cr3;
 use crate::image_cache;
 use crate::image_cache::ImageCache;
 use crate::sort;
@@ -35,7 +36,7 @@ const SKIP_EMPTY_KEY: &str = "skip_empty";
 const MAX_SKIPPED: usize = 64;
 const DEFAULT_DIRECTORY_ROWS: usize = 10;
 const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
-const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif";
+const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif, cr3";
 
 /// Keys listed in the help window; keep in sync with the handling of input.
 const KEY_BINDINGS: [(&str, &str); 15] = [
@@ -140,6 +141,8 @@ pub struct Application {
 impl Application {
     pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        cc.egui_ctx
+            .add_bytes_loader(std::sync::Arc::new(cr3::Cr3Loader::default()));
 
         // A directory is listed; a file is shown along with its siblings.
         let (dir, path) = match path {
@@ -724,7 +727,13 @@ impl Application {
 }
 
 fn image_uri(path: &Path) -> String {
-    format!("file://{}", path.display())
+    let scheme = if has_extension(path, &["cr3".to_owned()]) {
+        cr3::SCHEME
+    } else {
+        "file://"
+    };
+
+    format!("{scheme}{}", path.display())
 }
 
 fn stamp(path: &Path) -> Stamp {
