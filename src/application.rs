@@ -253,10 +253,22 @@ impl Application {
         egui::ScrollArea::both()
             .id_salt(path)
             .auto_shrink(false)
+            // Also drag with the mouse, by default it's only for touch screens.
+            .scroll_source(egui::scroll_area::ScrollSource::ALL)
             .show(ui, |ui| {
                 let size = image.load_and_calc_size(ui, view).unwrap_or(view);
                 let (area, _) = ui.allocate_exact_size(size.max(view), egui::Sense::hover());
                 ui.put(egui::Rect::from_center_size(area.center(), size), image);
+
+                let draggable = size.x > view.x || size.y > view.y;
+                if draggable && ui.rect_contains_pointer(ui.clip_rect()) {
+                    let cursor = if ui.input(|i| i.pointer.primary_down()) {
+                        egui::CursorIcon::Grabbing
+                    } else {
+                        egui::CursorIcon::Grab
+                    };
+                    ui.ctx().set_cursor_icon(cursor);
+                }
             });
     }
 
