@@ -6,6 +6,8 @@ use std::path::Path;
 use std::path::PathBuf;
 
 const SHOW_DOTTED_KEY: &str = "show_dotted";
+const EXTENSIONS_KEY: &str = "extensions";
+const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif";
 
 pub struct Application {
     path: Option<PathBuf>,
@@ -13,6 +15,8 @@ pub struct Application {
     show_files: bool,
     show_config: bool,
     show_dotted: bool,
+    /// Extensions as typed by the user, see `parse_extensions`.
+    extensions: String,
 }
 
 impl Application {
@@ -39,20 +43,28 @@ impl Application {
             .and_then(|storage| storage.get_string(SHOW_DOTTED_KEY))
             .is_none_or(|value| value == "true");
 
+        let extensions = cc
+            .storage
+            .and_then(|storage| storage.get_string(EXTENSIONS_KEY))
+            .unwrap_or_else(|| DEFAULT_EXTENSIONS.to_owned());
+
         Self {
             path,
             files,
             show_files: true,
             show_config: false,
             show_dotted,
+            extensions,
         }
     }
 
     fn file_list(&mut self, ui: &mut egui::Ui) {
+        let extensions = parse_extensions(&self.extensions);
         let files: Vec<&PathBuf> = self
             .files
             .iter()
             .filter(|path| self.show_dotted || !is_dotted(path))
+            .filter(|path| has_extension(path, &extensions))
             .collect();
         let height = ui.spacing().interact_size.y;
 
@@ -78,6 +90,11 @@ impl Application {
         ui.heading("Configuration");
         ui.separator();
         ui.checkbox(&mut self.show_dotted, "Show dotted files");
+        ui.label("Supported extensions (comma separated):");
+        ui.text_edit_singleline(&mut self.extensions);
+        if ui.button("Restore default extensions").clicked() {
+            self.extensions = DEFAULT_EXTENSIONS.to_owned();
+        }
         ui.separator();
 
         if ui.button("Close").clicked() {
@@ -89,6 +106,20 @@ impl Application {
 fn is_dotted(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+}
+
+/// Splits a list like "jpg, .PNG gif" into lowercase extensions without dots.
+fn parse_extensions(list: &str) -> Vec<String> {
+    list.split(|c: char| c == ',' || c.is_whitespace())
+        .map(|ext| ext.trim_start_matches('.').to_lowercase())
+        .filter(|ext| !ext.is_empty())
+        .collect()
+}
+
+fn has_extension(path: &Path, extensions: &[String]) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| extensions.contains(&ext.to_lowercase()))
 }
 
 /// Returns sorted paths of files in the directory, subdirectories are skipped.
@@ -107,6 +138,11 @@ fn list_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
 
 impl eframe::App for Application {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Letters typed into a text field are not shortcuts.
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+
         if ctx.input(|i| i.key_pressed(Key::Q)) {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
@@ -126,6 +162,7 @@ impl eframe::App for Application {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(SHOW_DOTTED_KEY, self.show_dotted.to_string());
+        storage.set_string(EXTENSIONS_KEY, self.extensions.clone());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -152,5 +189,20 @@ impl eframe::App for Application {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn extensions() {
+        let list = parse_extensions(" .JPG,png  gif,, ");
+        assert_eq!(list, ["jpg", "png", "gif"]);
+
+        assert!(has_extension(Path::new("a.Jpg"), &list));
+        assert!(!has_extension(Path::new("a.txt"), &list));
+        assert!(!has_extension(Path::new("png"), &list));
     }
 }
