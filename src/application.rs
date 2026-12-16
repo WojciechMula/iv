@@ -6,6 +6,7 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io;
 use std::ops::RangeInclusive;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -60,6 +61,10 @@ pub struct Application {
     stamps: HashMap<PathBuf, Stamp>,
     /// The image whose stamp has been checked already.
     checked: Option<PathBuf>,
+    /// Text of the current directory's edit box, when it's open.
+    path_input: Option<String>,
+    /// Give the edit box focus when it's drawn for the first time.
+    focus_path_input: bool,
 }
 
 impl Application {
@@ -132,6 +137,8 @@ impl Application {
             hovered: None,
             stamps: HashMap::new(),
             checked: None,
+            path_input: None,
+            focus_path_input: false,
         };
 
         match path {
@@ -174,6 +181,7 @@ impl Application {
             Ok((directories, files)) => {
                 remember_directory(&mut self.history, &dir);
                 self.current_dir = dir;
+                self.path_input = None;
                 self.directories = directories;
                 self.files = files;
                 self.restore_selection();
@@ -210,6 +218,65 @@ impl Application {
         match listable_ancestor(&self.current_dir) {
             Some(dir) => self.change_directory(dir),
             None => error!("No parent of '{}' left", self.current_dir.display()),
+        }
+    }
+
+    /// Goes to a path typed by the user: a directory, or a file to show.
+    fn go_to(&mut self, input: &str) {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let target = resolve_path(input, &self.current_dir, home.as_deref());
+
+        if target.is_file() {
+            if let Some(dir) = target.parent() {
+                self.change_directory(dir.to_path_buf());
+                if self.current_dir == dir {
+                    self.select(target);
+                    self.scroll_to_selected = true;
+                }
+            }
+            return;
+        }
+
+        match std::fs::read_dir(&target) {
+            Err(err) if is_gone(&err) => match listable_ancestor(&target) {
+                Some(dir) => self.change_directory(dir),
+                None => error!("No parent of '{}' left", target.display()),
+            },
+            // Success, or an error which gets reported.
+            _ => self.change_directory(target),
+        }
+    }
+
+    /// The current directory, which turns into an edit box when clicked.
+    fn current_directory(&mut self, ui: &mut egui::Ui) {
+        let current = self.current_dir.display().to_string();
+
+        let Some(input) = &mut self.path_input else {
+            let text = egui::RichText::new(current.as_str()).strong();
+            let label = egui::Label::new(text)
+                .truncate()
+                .selectable(false)
+                .sense(egui::Sense::click());
+            let response = ui.add(label).on_hover_cursor(egui::CursorIcon::Text);
+
+            if response.clicked() {
+                self.path_input = Some(current);
+                self.focus_path_input = true;
+            }
+            return;
+        };
+
+        let response = ui.add(egui::TextEdit::singleline(input).desired_width(f32::INFINITY));
+        if std::mem::take(&mut self.focus_path_input) {
+            response.request_focus();
+        } else if response.lost_focus() {
+            // Only Enter accepts the path; Escape or a click elsewhere cancel.
+            let accepted = ui.input(|i| i.key_pressed(Key::Enter));
+            let input = self.path_input.take().unwrap_or_default();
+
+            if accepted && !input.is_empty() && input != current {
+                self.go_to(&input);
+            }
         }
     }
 
@@ -438,6 +505,29 @@ fn listable_ancestor(dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// Makes an absolute path out of user input; "~" is the home directory,
+/// relative paths start at `base`, and "." and ".." are resolved.
+fn resolve_path(input: &str, base: &Path, home: Option<&Path>) -> PathBuf {
+    let path = Path::new(input);
+    let path = match (path.strip_prefix("~"), home) {
+        (Ok(rest), Some(home)) => home.join(rest),
+        _ => base.join(path),
+    };
+
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => (),
+            Component::ParentDir => {
+                result.pop();
+            }
+            _ => result.push(component),
+        }
+    }
+
+    result
+}
+
 /// Moves the directory to the front of the history, without duplicates.
 fn remember_directory(history: &mut Vec<PathBuf>, dir: &Path) {
     history.retain(|path| path != dir);
@@ -567,8 +657,7 @@ impl eframe::App for Application {
                         return;
                     }
 
-                    let current = self.current_dir.display().to_string();
-                    ui.add(egui::Label::new(egui::RichText::new(current).strong()).truncate());
+                    self.current_directory(ui);
                     ui.separator();
                     self.directory_list(ui);
                     ui.separator();
@@ -618,6 +707,18 @@ mod test {
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(listable_ancestor(&deep), Some(std::env::temp_dir()));
         assert_eq!(listable_ancestor(Path::new("/")), None);
+    }
+
+    #[test]
+    fn typed_paths() {
+        let resolve = |input| resolve_path(input, Path::new("/a/b"), Some(Path::new("/home/u")));
+
+        assert_eq!(resolve("/x/y/"), Path::new("/x/y"));
+        assert_eq!(resolve("c/./d"), Path::new("/a/b/c/d"));
+        assert_eq!(resolve("../c"), Path::new("/a/c"));
+        assert_eq!(resolve("/../.."), Path::new("/"));
+        assert_eq!(resolve("~"), Path::new("/home/u"));
+        assert_eq!(resolve("~/p"), Path::new("/home/u/p"));
     }
 
     #[test]
