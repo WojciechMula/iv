@@ -571,7 +571,7 @@ impl Application {
                         } else {
                             path.file_name().unwrap_or_default().to_string_lossy()
                         };
-                        let button = egui::Button::selectable(false, name).truncate();
+                        let button = egui::Button::selectable(false, monospace(name)).truncate();
 
                         if ui.add(button).clicked() {
                             clicked = Some(path.to_path_buf());
@@ -622,7 +622,7 @@ impl Application {
                 for &path in &files[rows] {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     let selected = self.path.as_ref() == Some(path);
-                    let mut button = egui::Button::selectable(selected, name).truncate();
+                    let mut button = egui::Button::selectable(selected, monospace(name)).truncate();
                     let details = self.details.get(path);
                     let column = match self.sort_by {
                         SortBy::Name | SortBy::Extension => None,
@@ -630,7 +630,7 @@ impl Application {
                         SortBy::Date => details.and_then(|d| d.modified).map(sort::timestamp),
                     };
                     if let Some(column) = column {
-                        button = button.right_text(egui::RichText::new(column).weak());
+                        button = button.right_text(monospace(column).weak());
                     }
 
                     if ui.add(button).clicked() {
@@ -848,6 +848,11 @@ fn skip_empty(mut dir: PathBuf, up: bool, show_dotted: bool, extensions: &[Strin
     }
 
     dir
+}
+
+/// Text in the font of the directory and file lists.
+fn monospace(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).monospace()
 }
 
 /// Widgets added inside fill the whole width, with text aligned to the left.
