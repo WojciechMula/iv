@@ -1088,8 +1088,8 @@ impl Application {
     }
 
     /// Writes the position on the list and the name of the image over its
-    /// lower left corner.
-    fn overlay(&self, ui: &egui::Ui, path: &Path) {
+    /// lower left corner. Returns the covered area.
+    fn overlay(&self, ui: &egui::Ui, path: &Path) -> egui::Rect {
         let files = self.visible_files();
         let index = files.iter().position(|&file| file == path);
         // The same color as in the file list.
@@ -1131,10 +1131,13 @@ impl Application {
         // Readable over both bright and dark images.
         painter.rect_filled(area, 3.0, egui::Color32::from_black_alpha(160));
         painter.galley(area.min + padding, galley, egui::Color32::WHITE);
+
+        area
     }
 
-    /// Draws the image; returns moves requested with the mouse wheel.
-    fn image(&mut self, ui: &mut egui::Ui, path: &Path) -> Vec<Move> {
+    /// Draws the image; returns moves requested with the mouse wheel and
+    /// whether the image is still loading.
+    fn image(&mut self, ui: &mut egui::Ui, path: &Path) -> (Vec<Move>, bool) {
         let view = ui.available_size();
         // One image pixel per screen pixel, also on HiDPI screens.
         let scale = 1.0 / ui.ctx().pixels_per_point();
@@ -1143,7 +1146,10 @@ impl Application {
         let turns = self.rotations.get(path).copied().unwrap_or(0);
         // The view as seen by the image before it's turned.
         let unturned_view = turned(view, turns);
-        let mut image = egui::Image::new(uri).fit_to_original_size(scale);
+        // A small one is painted in the corner instead.
+        let mut image = egui::Image::new(uri)
+            .fit_to_original_size(scale)
+            .show_loading_spinner(false);
         if preview {
             // Fills the view as the full size image would do.
             image = image.fit_to_exact_size(unturned_view);
@@ -1170,7 +1176,12 @@ impl Application {
         }
 
         let mut background = None;
+        let mut loading = false;
         let output = scroll_area.show(ui, |ui| {
+            loading = matches!(
+                image.load_for_size(ui.ctx(), unturned_view),
+                Ok(egui::load::TexturePoll::Pending { .. })
+            );
             let unturned = image
                 .load_and_calc_size(ui, unturned_view)
                 .unwrap_or(unturned_view);
@@ -1221,7 +1232,7 @@ impl Application {
             );
         }
 
-        moves
+        (moves, loading)
     }
 
     fn history(&mut self, ui: &mut egui::Ui) {
@@ -1327,6 +1338,20 @@ fn open_recovery(
 
 fn is_fullscreen(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+}
+
+/// Paints a small spinner in the lower left corner, or next to the overlay if
+/// it's there.
+fn loading_spinner(ui: &egui::Ui, overlay: Option<egui::Rect>) {
+    let size = ui.spacing().interact_size.y;
+    let corner = match overlay {
+        Some(area) => area.right_center() + egui::vec2(4.0, -0.5 * size),
+        None => ui.max_rect().left_bottom() + egui::vec2(4.0, -4.0 - size),
+    };
+    egui::Spinner::new().paint_at(
+        ui,
+        egui::Rect::from_min_size(corner, egui::Vec2::splat(size)),
+    );
 }
 
 /// "{position}/{count}"; a file which isn't listed has no position.
@@ -1806,9 +1831,11 @@ impl Application {
 
             match self.path.clone() {
                 Some(path) => {
-                    moves = self.image(ui, &path);
-                    if self.show_overlay {
-                        self.overlay(ui, &path);
+                    let loading;
+                    (moves, loading) = self.image(ui, &path);
+                    let overlay = self.show_overlay.then(|| self.overlay(ui, &path));
+                    if loading {
+                        loading_spinner(ui, overlay);
                     }
                 }
                 None => {
