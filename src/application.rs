@@ -33,6 +33,7 @@ const MARKED_KEY: &str = "marked";
 const MARK_UNDO_KEY: &str = "mark_undo";
 const FILTER_KEY: &str = "filter";
 const SHOW_OVERLAY_KEY: &str = "show_overlay";
+const ROTATIONS_KEY: &str = "rotations";
 /// Touchpads report points instead of lines; this many make one line.
 const POINTS_PER_LINE: f32 = 50.0;
 const CACHE_LIMIT_KEY: &str = "cache_limit_mb";
@@ -50,7 +51,7 @@ const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
 const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif, webp, cr3";
 
 /// Keys listed in the help window; keep in sync with the handling of input.
-const KEY_BINDINGS: [(&str, &str); 21] = [
+const KEY_BINDINGS: [(&str, &str); 23] = [
     ("F1", "Show or close this help"),
     ("Down / Right / PgDown / Space", "Next image"),
     ("Up / Left / PgUp / Backspace", "Previous image"),
@@ -62,6 +63,8 @@ const KEY_BINDINGS: [(&str, &str); 21] = [
     ("H", "Switch the side panel between files and history"),
     ("X", "Fit to window"),
     ("Z", "Original size"),
+    ("]", "Rotate the image left"),
+    ("[", "Rotate the image right"),
     ("F", "Enter or leave fullscreen"),
     ("I", "Show or hide the position and name of the image"),
     ("S", "Sort by the next criterion"),
@@ -189,6 +192,9 @@ pub struct Application {
     /// Give the edit box focus when it's drawn for the first time.
     focus_path_input: bool,
     show_help: bool,
+    /// Clockwise quarter turns of the images rotated by the user, on top of the
+    /// orientation stored in the file.
+    rotations: HashMap<PathBuf, u8>,
     /// Show the position and name of the image in its corner.
     show_overlay: bool,
     /// Files to move to the trash once the user confirms.
@@ -315,6 +321,10 @@ impl Application {
             .and_then(|storage| storage.get_string(SHOW_OVERLAY_KEY))
             .is_some_and(|value| value == "true");
 
+        let rotations = saved
+            .and_then(|storage| eframe::get_value(storage, ROTATIONS_KEY))
+            .unwrap_or_default();
+
         let mut app = Self {
             path: None,
             current_dir: dir,
@@ -339,6 +349,7 @@ impl Application {
             path_input: None,
             focus_path_input: false,
             show_help: false,
+            rotations,
             show_overlay,
             trash_request: None,
             wheel: 0.0,
@@ -1062,6 +1073,20 @@ impl Application {
         });
     }
 
+    /// Turns the displayed image by the given number of clockwise quarters.
+    fn rotate(&mut self, quarters: u8) {
+        let Some(path) = &self.path else {
+            return;
+        };
+
+        let turns = (self.rotations.get(path).copied().unwrap_or(0) + quarters) % 4;
+        if turns == 0 {
+            self.rotations.remove(path);
+        } else {
+            self.rotations.insert(path.clone(), turns);
+        }
+    }
+
     /// Writes the position on the list and the name of the image over its
     /// lower left corner.
     fn overlay(&self, ui: &egui::Ui, path: &Path) {
@@ -1115,13 +1140,16 @@ impl Application {
         let scale = 1.0 / ui.ctx().pixels_per_point();
         let uri = image_uri(path, self.original_size);
         let preview = uri.starts_with(cr3::PREVIEW_SCHEME);
+        let turns = self.rotations.get(path).copied().unwrap_or(0);
+        // The view as seen by the image before it's turned.
+        let unturned_view = turned(view, turns);
         let mut image = egui::Image::new(uri).fit_to_original_size(scale);
         if preview {
             // Fills the view as the full size image would do.
-            image = image.fit_to_exact_size(view);
+            image = image.fit_to_exact_size(unturned_view);
         } else if !self.original_size {
             // Limits only images larger than the view, smaller ones are not scaled up.
-            image = image.max_size(view);
+            image = image.max_size(unturned_view);
         }
 
         let mut moves = Vec::new();
@@ -1143,10 +1171,24 @@ impl Application {
 
         let mut background = None;
         let output = scroll_area.show(ui, |ui| {
-            let size = image.load_and_calc_size(ui, view).unwrap_or(view);
+            let unturned = image
+                .load_and_calc_size(ui, unturned_view)
+                .unwrap_or(unturned_view);
+            // The size on screen.
+            let size = turned(unturned, turns);
             let (area, response) = ui.allocate_exact_size(size.max(view), egui::Sense::click());
             background = Some(response);
-            ui.put(egui::Rect::from_center_size(area.center(), size), image);
+            let rect = egui::Rect::from_center_size(area.center(), unturned);
+            if turns == 0 {
+                ui.put(rect, image);
+            } else {
+                // Not `put`, which skips the image if the rectangle before the
+                // turn is out of view.
+                let angle = f32::from(turns) * std::f32::consts::FRAC_PI_2;
+                image
+                    .rotate(angle, egui::Vec2::splat(0.5))
+                    .paint_at(ui, rect);
+            }
 
             let draggable = overflows(size, view);
             let hovered = ui.rect_contains_pointer(ui.clip_rect());
@@ -1464,6 +1506,15 @@ fn moved_index(current: Option<usize>, count: usize, step: Move) -> Option<usize
     })
 }
 
+/// Size of a rectangle after the given number of quarter turns.
+fn turned(size: egui::Vec2, turns: u8) -> egui::Vec2 {
+    if turns % 2 == 1 {
+        egui::vec2(size.y, size.x)
+    } else {
+        size
+    }
+}
+
 /// Whether an image of this size needs scrolling. Scaling to the view can exceed
 /// it by a rounding error, so differences below half a point don't count.
 fn overflows(size: egui::Vec2, view: egui::Vec2) -> bool {
@@ -1603,6 +1654,13 @@ impl eframe::App for Application {
                 }
             }
 
+            // Left is three quarters clockwise.
+            for (key, quarters) in [(Key::CloseBracket, 3), (Key::OpenBracket, 1)] {
+                if ctx.input(|i| i.key_pressed(key) && i.modifiers.is_none()) {
+                    self.rotate(quarters);
+                }
+            }
+
             if ctx.input(|i| i.key_pressed(Key::I) && i.modifiers.is_none()) {
                 self.show_overlay = !self.show_overlay;
             }
@@ -1664,6 +1722,7 @@ impl eframe::App for Application {
         storage.set_string(CACHE_LIMIT_KEY, self.cache_limit_mb.to_string());
         storage.set_string(SORT_BY_KEY, self.sort_by.label().to_owned());
         storage.set_string(SORT_ASCENDING_KEY, self.sort_ascending.to_string());
+        eframe::set_value(storage, ROTATIONS_KEY, &self.rotations);
         storage.set_string(SHOW_OVERLAY_KEY, self.show_overlay.to_string());
         storage.set_string(SKIP_EMPTY_KEY, self.skip_empty.to_string());
         eframe::set_value(storage, SELECTED_KEY, &self.selected);
@@ -1832,6 +1891,15 @@ mod test {
         let meminfo = "MemTotal:       16318412 kB\nMemFree:         123 kB\n";
         assert_eq!(total_memory(meminfo), Some(16318412 * 1024));
         assert_eq!(total_memory("MemFree: 123 kB\n"), None);
+    }
+
+    #[test]
+    fn turned_sizes() {
+        let size = egui::vec2(3.0, 2.0);
+        assert_eq!(turned(size, 0), size);
+        assert_eq!(turned(size, 1), egui::vec2(2.0, 3.0));
+        assert_eq!(turned(size, 2), size);
+        assert_eq!(turned(size, 3), egui::vec2(2.0, 3.0));
     }
 
     #[test]
