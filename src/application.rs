@@ -370,13 +370,19 @@ impl Application {
 
     /// Files which pass the filters, in the order of the list.
     fn visible_files(&self) -> Vec<&PathBuf> {
+        let mut files = self.listed_files();
+        files.retain(|path| self.filter.accepts(self.marks.contains(path)));
+        files
+    }
+
+    /// Files which can be listed, regardless of their marks.
+    fn listed_files(&self) -> Vec<&PathBuf> {
         let extensions = parse_extensions(&self.extensions);
 
         self.files
             .iter()
             .filter(|path| self.show_dotted || !is_dotted(path))
             .filter(|path| has_extension(path, &extensions))
-            .filter(|path| self.filter.accepts(self.marks.contains(path)))
             .collect()
     }
 
@@ -634,6 +640,21 @@ impl Application {
         let mut ascending = self.sort_ascending;
         let mut filter = self.filter;
 
+        let listed = self.listed_files();
+        let marked = listed
+            .iter()
+            .filter(|path| self.marks.contains(path))
+            .count();
+        let total = listed.len();
+        let with_count = |filter: Filter| {
+            let count = match filter {
+                Filter::All => total,
+                Filter::Marked => marked,
+                Filter::Unmarked => total - marked,
+            };
+            format!("{} ({count})", filter.label())
+        };
+
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("sort by")
                 .selected_text(by.label())
@@ -647,10 +668,10 @@ impl Application {
             ui.selectable_value(&mut ascending, false, "⬇")
                 .on_hover_text("Descending");
             egui::ComboBox::from_id_salt("filter")
-                .selected_text(filter.label())
+                .selected_text(with_count(filter))
                 .show_ui(ui, |ui| {
                     for option in Filter::ALL {
-                        ui.selectable_value(&mut filter, option, option.label());
+                        ui.selectable_value(&mut filter, option, with_count(option));
                     }
                 });
         });
