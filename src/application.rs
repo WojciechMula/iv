@@ -32,11 +32,13 @@ const HISTORY_LIMIT: usize = 100;
 const MARKED_KEY: &str = "marked";
 const MARK_UNDO_KEY: &str = "mark_undo";
 const FILTER_KEY: &str = "filter";
+const SHOW_OVERLAY_KEY: &str = "show_overlay";
 /// Touchpads report points instead of lines; this many make one line.
 const POINTS_PER_LINE: f32 = 50.0;
 const CACHE_LIMIT_KEY: &str = "cache_limit_mb";
-const DEFAULT_CACHE_LIMIT_MB: usize = 512;
-const CACHE_LIMIT_RANGE: RangeInclusive<usize> = 0..=16384;
+const DEFAULT_CACHE_LIMIT_MB: usize = 2048;
+/// The highest cache limit, if the amount of installed memory is unknown.
+const FALLBACK_MAX_CACHE_LIMIT_MB: usize = 16384;
 const MEGABYTE: usize = 1024 * 1024;
 const SORT_BY_KEY: &str = "sort_by";
 const SORT_ASCENDING_KEY: &str = "sort_ascending";
@@ -48,7 +50,7 @@ const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
 const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif, webp, cr3";
 
 /// Keys listed in the help window; keep in sync with the handling of input.
-const KEY_BINDINGS: [(&str, &str); 20] = [
+const KEY_BINDINGS: [(&str, &str); 21] = [
     ("F1", "Show or close this help"),
     ("Down / Right / PgDown / Space", "Next image"),
     ("Up / Left / PgUp / Backspace", "Previous image"),
@@ -61,6 +63,7 @@ const KEY_BINDINGS: [(&str, &str); 20] = [
     ("X", "Fit to window"),
     ("Z", "Original size"),
     ("F", "Enter or leave fullscreen"),
+    ("I", "Show or hide the position and name of the image"),
     ("S", "Sort by the next criterion"),
     ("Shift + S", "Switch between ascending and descending order"),
     ("Delete", "Move the image to the trash, after confirmation"),
@@ -186,6 +189,8 @@ pub struct Application {
     /// Give the edit box focus when it's drawn for the first time.
     focus_path_input: bool,
     show_help: bool,
+    /// Show the position and name of the image in its corner.
+    show_overlay: bool,
     /// Files to move to the trash once the user confirms.
     trash_request: Option<Vec<PathBuf>>,
     /// Wheel movement which hasn't added up to a whole line yet.
@@ -195,6 +200,8 @@ pub struct Application {
     cache: ImageCache,
     /// Memory allowed for images, in megabytes.
     cache_limit_mb: usize,
+    /// Installed memory in megabytes, if known.
+    total_memory_mb: Option<usize>,
     /// Sizes and dates of the listed files.
     details: HashMap<PathBuf, Details>,
     sort_by: SortBy,
@@ -281,11 +288,16 @@ impl Application {
             .and_then(|value| Filter::from_label(&value))
             .unwrap_or_default();
 
+        let total_memory_mb = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|meminfo| total_memory(&meminfo))
+            .map(|bytes| bytes / MEGABYTE);
+
         let cache_limit_mb = saved
             .and_then(|storage| storage.get_string(CACHE_LIMIT_KEY))
             .and_then(|value| value.parse().ok())
             .unwrap_or(DEFAULT_CACHE_LIMIT_MB)
-            .min(*CACHE_LIMIT_RANGE.end());
+            .min(total_memory_mb.unwrap_or(FALLBACK_MAX_CACHE_LIMIT_MB));
 
         let sort_by = saved
             .and_then(|storage| storage.get_string(SORT_BY_KEY))
@@ -298,6 +310,10 @@ impl Application {
         let skip_empty = saved
             .and_then(|storage| storage.get_string(SKIP_EMPTY_KEY))
             .is_none_or(|value| value == "true");
+
+        let show_overlay = saved
+            .and_then(|storage| storage.get_string(SHOW_OVERLAY_KEY))
+            .is_some_and(|value| value == "true");
 
         let mut app = Self {
             path: None,
@@ -323,11 +339,13 @@ impl Application {
             path_input: None,
             focus_path_input: false,
             show_help: false,
+            show_overlay,
             trash_request: None,
             wheel: 0.0,
             scroll_offset: egui::Vec2::ZERO,
             cache: ImageCache::default(),
             cache_limit_mb,
+            total_memory_mb,
             details: HashMap::new(),
             sort_by,
             sort_ascending,
@@ -1044,6 +1062,52 @@ impl Application {
         });
     }
 
+    /// Writes the position on the list and the name of the image over its
+    /// lower left corner.
+    fn overlay(&self, ui: &egui::Ui, path: &Path) {
+        let files = self.visible_files();
+        let index = files.iter().position(|&file| file == path);
+        // The same color as in the file list.
+        let name_color = if self.marks.contains(path) {
+            ui.visuals().warn_fg_color
+        } else {
+            egui::Color32::WHITE
+        };
+
+        let mut text = egui::text::LayoutJob::default();
+        let parts = [
+            (
+                overlay_position(index, files.len()),
+                egui::TextStyle::Body,
+                egui::Color32::WHITE,
+            ),
+            (
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                egui::TextStyle::Monospace,
+                name_color,
+            ),
+        ];
+        for (part, style, color) in parts {
+            let space = if text.is_empty() { 0.0 } else { 6.0 };
+            let font = style.resolve(ui.style());
+            text.append(&part, space, egui::TextFormat::simple(font, color));
+        }
+
+        let painter = ui.painter();
+        let galley = painter.layout_job(text);
+        let padding = egui::vec2(4.0, 2.0);
+        let corner = ui.max_rect().left_bottom() + egui::vec2(4.0, -4.0);
+        let size = galley.size() + 2.0 * padding;
+        let area = egui::Rect::from_min_size(corner - egui::vec2(0.0, size.y), size);
+
+        // Readable over both bright and dark images.
+        painter.rect_filled(area, 3.0, egui::Color32::from_black_alpha(160));
+        painter.galley(area.min + padding, galley, egui::Color32::WHITE);
+    }
+
     /// Draws the image; returns moves requested with the mouse wheel.
     fn image(&mut self, ui: &mut egui::Ui, path: &Path) -> Vec<Move> {
         let view = ui.available_size();
@@ -1167,7 +1231,11 @@ impl Application {
         });
         ui.horizontal(|ui| {
             ui.label("Image cache limit (MB):");
-            ui.add(egui::DragValue::new(&mut self.cache_limit_mb).range(CACHE_LIMIT_RANGE));
+            let max = self.total_memory_mb.unwrap_or(FALLBACK_MAX_CACHE_LIMIT_MB);
+            ui.add(egui::DragValue::new(&mut self.cache_limit_mb).range(0..=max));
+            if let Some(total) = self.total_memory_mb {
+                ui.label(format!("of {total} MB installed"));
+            }
         });
         let in_use = image_cache::byte_size(ui.ctx()) / MEGABYTE;
         ui.label(format!("In use: {in_use} MB"));
@@ -1217,6 +1285,21 @@ fn open_recovery(
 
 fn is_fullscreen(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+}
+
+/// "{position}/{count}"; a file which isn't listed has no position.
+fn overlay_position(index: Option<usize>, count: usize) -> String {
+    let position = index.map_or_else(|| "-".to_owned(), |index| (index + 1).to_string());
+
+    format!("{position}/{count}")
+}
+
+/// Installed memory in bytes, from the contents of "/proc/meminfo".
+fn total_memory(meminfo: &str) -> Option<usize> {
+    let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
+    let kilobytes: usize = line.split_whitespace().nth(1)?.parse().ok()?;
+
+    kilobytes.checked_mul(1024)
 }
 
 /// What to load to show the image, either fitted to the view or in original size.
@@ -1520,6 +1603,10 @@ impl eframe::App for Application {
                 }
             }
 
+            if ctx.input(|i| i.key_pressed(Key::I) && i.modifiers.is_none()) {
+                self.show_overlay = !self.show_overlay;
+            }
+
             if ctx.input(|i| i.key_pressed(Key::F) && i.modifiers.is_none()) {
                 self.toggle_fullscreen(ctx);
             }
@@ -1577,6 +1664,7 @@ impl eframe::App for Application {
         storage.set_string(CACHE_LIMIT_KEY, self.cache_limit_mb.to_string());
         storage.set_string(SORT_BY_KEY, self.sort_by.label().to_owned());
         storage.set_string(SORT_ASCENDING_KEY, self.sort_ascending.to_string());
+        storage.set_string(SHOW_OVERLAY_KEY, self.show_overlay.to_string());
         storage.set_string(SKIP_EMPTY_KEY, self.skip_empty.to_string());
         eframe::set_value(storage, SELECTED_KEY, &self.selected);
         eframe::set_value(storage, HISTORY_KEY, &self.history);
@@ -1658,7 +1746,12 @@ impl Application {
             }
 
             match self.path.clone() {
-                Some(path) => moves = self.image(ui, &path),
+                Some(path) => {
+                    moves = self.image(ui, &path);
+                    if self.show_overlay {
+                        self.overlay(ui, &path);
+                    }
+                }
                 None => {
                     let response = ui.interact(
                         ui.max_rect(),
@@ -1726,6 +1819,19 @@ mod test {
         assert_eq!(closest(b, &[a, c, d]), Some(c));
         assert_eq!(closest(d, &[a, b]), Some(b));
         assert_eq!(closest(a, &[]), None);
+    }
+
+    #[test]
+    fn overlay() {
+        assert_eq!(overlay_position(Some(0), 12), "1/12");
+        assert_eq!(overlay_position(None, 0), "-/0");
+    }
+
+    #[test]
+    fn memory_size() {
+        let meminfo = "MemTotal:       16318412 kB\nMemFree:         123 kB\n";
+        assert_eq!(total_memory(meminfo), Some(16318412 * 1024));
+        assert_eq!(total_memory("MemFree: 123 kB\n"), None);
     }
 
     #[test]
