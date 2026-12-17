@@ -48,7 +48,7 @@ const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
 const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif, webp, cr3";
 
 /// Keys listed in the help window; keep in sync with the handling of input.
-const KEY_BINDINGS: [(&str, &str); 19] = [
+const KEY_BINDINGS: [(&str, &str); 20] = [
     ("F1", "Show or close this help"),
     ("Down / Right / PgDown / Space", "Next image"),
     ("Up / Left / PgUp / Backspace", "Previous image"),
@@ -60,6 +60,7 @@ const KEY_BINDINGS: [(&str, &str); 19] = [
     ("H", "Switch the side panel between files and history"),
     ("X", "Fit to window"),
     ("Z", "Original size"),
+    ("F", "Enter or leave fullscreen"),
     ("S", "Sort by the next criterion"),
     ("Shift + S", "Switch between ascending and descending order"),
     ("Delete", "Move the image to the trash, after confirmation"),
@@ -67,7 +68,10 @@ const KEY_BINDINGS: [(&str, &str); 19] = [
     ("Shift + M", "Show all, marked or unmarked files"),
     ("U / Ctrl + Z", "Undo a change of marks in this directory"),
     ("Enter", "Go to the typed directory"),
-    ("Esc", "Close help, configuration, history or path edit box"),
+    (
+        "Esc",
+        "Close help, configuration, history or path edit box, leave fullscreen",
+    ),
 ];
 
 /// Which files to list, depending on their marks.
@@ -151,6 +155,8 @@ pub struct Application {
     directories: Vec<PathBuf>,
     files: Vec<PathBuf>,
     show_files: bool,
+    /// Whether to show the side panel again after leaving fullscreen.
+    files_before_fullscreen: bool,
     show_config: bool,
     /// The side panel shows the history instead of directories and files.
     show_history: bool,
@@ -299,6 +305,7 @@ impl Application {
             directories,
             files: Vec::new(),
             show_files: true,
+            files_before_fullscreen: true,
             show_config: false,
             show_history: false,
             show_dotted,
@@ -1009,6 +1016,34 @@ impl Application {
         }
     }
 
+    /// Enters or leaves fullscreen. It starts with just the image; the side
+    /// panel can still be shown.
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        let enter = !is_fullscreen(ctx);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enter));
+
+        if enter {
+            self.files_before_fullscreen = self.show_files;
+            self.show_files = false;
+        } else {
+            self.show_files = self.files_before_fullscreen;
+        }
+    }
+
+    /// The context menu of the image area.
+    fn image_menu(&mut self, response: &egui::Response) {
+        response.context_menu(|ui| {
+            let label = if is_fullscreen(ui.ctx()) {
+                "Leave fullscreen"
+            } else {
+                "Fullscreen"
+            };
+            if ui.button(label).clicked() {
+                self.toggle_fullscreen(ui.ctx());
+            }
+        });
+    }
+
     /// Draws the image; returns moves requested with the mouse wheel.
     fn image(&mut self, ui: &mut egui::Ui, path: &Path) -> Vec<Move> {
         let view = ui.available_size();
@@ -1042,9 +1077,11 @@ impl Application {
             scroll_area = scroll_area.scroll_offset(stored);
         }
 
+        let mut background = None;
         let output = scroll_area.show(ui, |ui| {
             let size = image.load_and_calc_size(ui, view).unwrap_or(view);
-            let (area, _) = ui.allocate_exact_size(size.max(view), egui::Sense::hover());
+            let (area, response) = ui.allocate_exact_size(size.max(view), egui::Sense::click());
+            background = Some(response);
             ui.put(egui::Rect::from_center_size(area.center(), size), image);
 
             let draggable = overflows(size, view);
@@ -1064,6 +1101,10 @@ impl Application {
                 ui.ctx().set_cursor_icon(cursor);
             }
         });
+
+        if let Some(response) = background {
+            self.image_menu(&response);
+        }
 
         if self.original_size {
             let max = (output.content_size - output.inner_rect.size()).max(egui::Vec2::ZERO);
@@ -1172,6 +1213,10 @@ fn open_recovery(
     }
 
     (Some(recovery), recovered)
+}
+
+fn is_fullscreen(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
 }
 
 /// What to load to show the image, either fitted to the view or in original size.
@@ -1466,8 +1511,17 @@ impl eframe::App for Application {
                 self.show_files = true;
             }
 
+            // Escape closes the history first.
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                self.show_history = false;
+                if is_fullscreen(ctx) && !(self.show_files && self.show_history) {
+                    self.toggle_fullscreen(ctx);
+                } else {
+                    self.show_history = false;
+                }
+            }
+
+            if ctx.input(|i| i.key_pressed(Key::F) && i.modifiers.is_none()) {
+                self.toggle_fullscreen(ctx);
             }
 
             let (pressed, modifiers) = ctx.input(|i| (i.key_pressed(Key::S), i.modifiers));
@@ -1593,7 +1647,12 @@ impl Application {
 
         let mut moves = Vec::new();
 
-        egui::CentralPanel::default().show(ui, |ui| {
+        let mut frame = egui::Frame::central_panel(ui.style());
+        if is_fullscreen(ui.ctx()) {
+            // The image reaches the edges of the screen.
+            frame.inner_margin = egui::Margin::ZERO;
+        }
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             if ui.rect_contains_pointer(ui.max_rect()) {
                 self.hovered = Some(Area::Files);
             }
@@ -1601,6 +1660,12 @@ impl Application {
             match self.path.clone() {
                 Some(path) => moves = self.image(ui, &path),
                 None => {
+                    let response = ui.interact(
+                        ui.max_rect(),
+                        ui.scope_id().with("no image"),
+                        egui::Sense::click(),
+                    );
+                    self.image_menu(&response);
                     ui.centered_and_justified(|ui| ui.label("No image selected"));
                 }
             }
