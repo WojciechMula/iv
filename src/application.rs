@@ -81,7 +81,7 @@ const KEY_BINDINGS: [(&str, &str); 23] = [
 ];
 
 /// Which files to list, depending on their marks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum Filter {
     #[default]
     All,
@@ -977,7 +977,7 @@ impl Application {
         context_menu(background, None);
 
         let mut area = egui::ScrollArea::vertical()
-            .id_salt(("files", &self.current_dir))
+            .id_salt(("files", &self.current_dir, &self.filter))
             .auto_shrink(false);
 
         if scroll {
