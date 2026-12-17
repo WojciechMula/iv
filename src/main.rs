@@ -2,6 +2,7 @@ mod application;
 mod cmdline;
 mod cr3;
 mod image_cache;
+mod marks;
 mod sort;
 
 use application::Application;

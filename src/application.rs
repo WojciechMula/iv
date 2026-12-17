@@ -1,6 +1,7 @@
 use crate::cr3;
 use crate::image_cache;
 use crate::image_cache::ImageCache;
+use crate::marks::Marks;
 use crate::sort;
 use crate::sort::Details;
 use crate::sort::SortBy;
@@ -23,6 +24,9 @@ const DIRECTORY_ROWS_KEY: &str = "directory_rows";
 const SELECTED_KEY: &str = "selected";
 const HISTORY_KEY: &str = "history";
 const HISTORY_LIMIT: usize = 100;
+const MARKED_KEY: &str = "marked";
+const MARK_UNDO_KEY: &str = "mark_undo";
+const FILTER_KEY: &str = "filter";
 /// Touchpads report points instead of lines; this many make one line.
 const POINTS_PER_LINE: f32 = 50.0;
 const CACHE_LIMIT_KEY: &str = "cache_limit_mb";
@@ -39,7 +43,7 @@ const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
 const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif, webp, cr3";
 
 /// Keys listed in the help window; keep in sync with the handling of input.
-const KEY_BINDINGS: [(&str, &str); 15] = [
+const KEY_BINDINGS: [(&str, &str); 18] = [
     ("F1", "Show or close this help"),
     ("Down / Right / PgDown / Space", "Next image"),
     ("Up / Left / PgUp / Backspace", "Previous image"),
@@ -53,9 +57,54 @@ const KEY_BINDINGS: [(&str, &str); 15] = [
     ("Z", "Original size"),
     ("S", "Sort by the next criterion"),
     ("Shift + S", "Switch between ascending and descending order"),
+    ("M", "Mark or unmark the image"),
+    ("Shift + M", "Show all, marked or unmarked files"),
+    ("U / Ctrl + Z", "Undo a change of marks in this directory"),
     ("Enter", "Go to the typed directory"),
     ("Esc", "Close help, configuration, history or path edit box"),
 ];
+
+/// Which files to list, depending on their marks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Filter {
+    #[default]
+    All,
+    Marked,
+    Unmarked,
+}
+
+impl Filter {
+    const ALL: [Filter; 3] = [Self::All, Self::Marked, Self::Unmarked];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Marked => "marked",
+            Self::Unmarked => "unmarked",
+        }
+    }
+
+    fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|filter| filter.label() == label)
+    }
+
+    /// The following one, the last is followed by the first.
+    fn next(self) -> Self {
+        match self {
+            Self::All => Self::Marked,
+            Self::Marked => Self::Unmarked,
+            Self::Unmarked => Self::All,
+        }
+    }
+
+    fn accepts(self, marked: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Marked => marked,
+            Self::Unmarked => !marked,
+        }
+    }
+}
 
 /// Which file to select, relative to the listed ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +161,8 @@ pub struct Application {
     scroll_to_selected: bool,
     /// Visited directories, the most recent first.
     history: Vec<PathBuf>,
+    marks: Marks,
+    filter: Filter,
     /// The area under the cursor.
     hovered: Option<Area>,
     /// State of files at the time they were displayed.
@@ -195,6 +246,22 @@ impl Application {
             .unwrap_or_default();
         remember_directory(&mut history, &dir);
 
+        let marks = Marks {
+            files: cc
+                .storage
+                .and_then(|storage| eframe::get_value(storage, MARKED_KEY))
+                .unwrap_or_default(),
+            undo: cc
+                .storage
+                .and_then(|storage| eframe::get_value(storage, MARK_UNDO_KEY))
+                .unwrap_or_default(),
+        };
+        let filter = cc
+            .storage
+            .and_then(|storage| storage.get_string(FILTER_KEY))
+            .and_then(|value| Filter::from_label(&value))
+            .unwrap_or_default();
+
         let cache_limit_mb = cc
             .storage
             .and_then(|storage| storage.get_string(CACHE_LIMIT_KEY))
@@ -232,6 +299,8 @@ impl Application {
             selected,
             scroll_to_selected: false,
             history,
+            marks,
+            filter,
             hovered: None,
             stamps: HashMap::new(),
             checked: None,
@@ -280,7 +349,79 @@ impl Application {
             .iter()
             .filter(|path| self.show_dotted || !is_dotted(path))
             .filter(|path| has_extension(path, &extensions))
+            .filter(|path| self.filter.accepts(self.marks.contains(path)))
             .collect()
+    }
+
+    fn toggle_mark(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+
+        self.marks.toggle(&self.current_dir, path);
+        self.keep_selection_visible();
+    }
+
+    fn set_filter(&mut self, filter: Filter) {
+        if filter == self.filter {
+            return;
+        }
+
+        self.filter = filter;
+        self.update_selection();
+    }
+
+    /// Removes marks of all files of the current directory, also of the hidden ones.
+    fn clear_marks(&mut self) {
+        self.marks.clear(&self.current_dir);
+        self.update_selection();
+    }
+
+    fn undo_marks(&mut self) {
+        let Some(change) = self.marks.undo(&self.current_dir) else {
+            return;
+        };
+
+        // Go back to the file, if it was the only one changed.
+        if let [path] = change.as_slice()
+            && self.visible_files().contains(&path)
+        {
+            self.select(path.clone());
+        }
+        self.update_selection();
+    }
+
+    /// Adjusts the selection after the set of visible files has changed.
+    fn update_selection(&mut self) {
+        if self.path.is_some() {
+            self.keep_selection_visible();
+        } else {
+            self.restore_selection();
+        }
+        // The selected file may have moved in the list.
+        self.scroll_to_selected = true;
+    }
+
+    /// If marks or the filter have hidden the selected file, selects the closest one.
+    fn keep_selection_visible(&mut self) {
+        let Some(current) = &self.path else {
+            return;
+        };
+        let visible = self.visible_files();
+        if visible.contains(&current) {
+            return;
+        }
+
+        match closest_file(&self.files, current, &visible).cloned() {
+            Some(path) => {
+                self.select(path);
+                self.scroll_to_selected = true;
+            }
+            None => {
+                self.path = None;
+                self.prefetch = None;
+            }
+        }
     }
 
     fn move_selection(&mut self, step: Move) {
@@ -365,6 +506,7 @@ impl Application {
     fn sort_controls(&mut self, ui: &mut egui::Ui) {
         let mut by = self.sort_by;
         let mut ascending = self.sort_ascending;
+        let mut filter = self.filter;
 
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("sort by")
@@ -378,9 +520,17 @@ impl Application {
                 .on_hover_text("Ascending");
             ui.selectable_value(&mut ascending, false, "⬇")
                 .on_hover_text("Descending");
+            egui::ComboBox::from_id_salt("filter")
+                .selected_text(filter.label())
+                .show_ui(ui, |ui| {
+                    for option in Filter::ALL {
+                        ui.selectable_value(&mut filter, option, option.label());
+                    }
+                });
         });
 
         self.set_order(by, ascending);
+        self.set_filter(filter);
     }
 
     /// Reads the current directory again, after the cursor entered the area.
@@ -602,6 +752,27 @@ impl Application {
         let height = ui.spacing().interact_size.y;
 
         let mut clicked = None;
+        let mark_color = ui.visuals().warn_fg_color;
+        let can_undo = self.marks.can_undo(&self.current_dir);
+        let mut clear_marks = false;
+        let mut undo = false;
+        let mut context_menu = |response: egui::Response| {
+            response.context_menu(|ui| {
+                if ui.button("Clear marks").clicked() {
+                    clear_marks = true;
+                }
+                let button = egui::Button::new("Undo marks").shortcut_text("U");
+                if ui.add_enabled(can_undo, button).clicked() {
+                    undo = true;
+                }
+            });
+        };
+        // The space not taken by files; added first, so that they are above it.
+        context_menu(ui.interact(
+            ui.available_rect_before_wrap(),
+            ui.scope_id().with("file list background"),
+            egui::Sense::click(),
+        ));
 
         let mut area = egui::ScrollArea::vertical()
             .id_salt(("files", &self.current_dir))
@@ -624,7 +795,11 @@ impl Application {
                 for &path in &files[rows] {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     let selected = self.path.as_ref() == Some(path);
-                    let mut button = egui::Button::selectable(selected, monospace(name)).truncate();
+                    let mut text = monospace(name);
+                    if self.marks.contains(path) {
+                        text = text.color(mark_color);
+                    }
+                    let mut button = egui::Button::selectable(selected, text).truncate();
                     let details = self.details.get(path);
                     let column = match self.sort_by {
                         SortBy::Name | SortBy::Extension => None,
@@ -635,9 +810,11 @@ impl Application {
                         button = button.right_text(monospace(column).weak());
                     }
 
-                    if ui.add(button).clicked() {
+                    let response = ui.add(button);
+                    if response.clicked() {
                         clicked = Some(path.clone());
                     }
+                    context_menu(response);
                 }
             });
         });
@@ -648,6 +825,12 @@ impl Application {
 
         if let Some(path) = clicked {
             self.select(path);
+        }
+        if clear_marks {
+            self.clear_marks();
+        }
+        if undo {
+            self.undo_marks();
         }
     }
 
@@ -913,6 +1096,23 @@ fn pick_file<'a>(
         .or_else(|| files.clone().next())
 }
 
+/// The visible file which follows `current` in the list of all files; if there's
+/// none, the last one which precedes it.
+fn closest_file<'a>(
+    files: &[PathBuf],
+    current: &Path,
+    visible: &[&'a PathBuf],
+) -> Option<&'a PathBuf> {
+    let position = |path: &Path| files.iter().position(|file| file == path);
+    let current = position(current);
+
+    visible
+        .iter()
+        .find(|path| position(path) > current)
+        .or(visible.last())
+        .copied()
+}
+
 /// Index of the file to select, `None` if the list is empty. Stops at both ends.
 fn moved_index(current: Option<usize>, count: usize, step: Move) -> Option<usize> {
     let last = count.checked_sub(1)?;
@@ -1063,6 +1263,21 @@ impl eframe::App for Application {
                 }
             }
 
+            let (pressed, modifiers) = ctx.input(|i| (i.key_pressed(Key::M), i.modifiers));
+            if pressed && !modifiers.command && !modifiers.alt {
+                if modifiers.shift {
+                    self.set_filter(self.filter.next());
+                } else {
+                    self.toggle_mark();
+                }
+            }
+
+            let (u, z, modifiers) =
+                ctx.input(|i| (i.key_pressed(Key::U), i.key_pressed(Key::Z), i.modifiers));
+            if (u && !modifiers.command || z && modifiers.command) && !modifiers.alt {
+                self.undo_marks();
+            }
+
             for (key, step) in MOVE_KEYS {
                 if ctx.input(|i| i.key_pressed(key)) {
                     self.move_selection(step);
@@ -1073,7 +1288,7 @@ impl eframe::App for Application {
                 self.original_size = false;
             }
 
-            if ctx.input(|i| i.key_pressed(Key::Z)) {
+            if ctx.input(|i| i.key_pressed(Key::Z) && !i.modifiers.command) {
                 self.original_size = true;
             }
         }
@@ -1090,6 +1305,9 @@ impl eframe::App for Application {
         storage.set_string(SKIP_EMPTY_KEY, self.skip_empty.to_string());
         eframe::set_value(storage, SELECTED_KEY, &self.selected);
         eframe::set_value(storage, HISTORY_KEY, &self.history);
+        eframe::set_value(storage, MARKED_KEY, &self.marks.files);
+        eframe::set_value(storage, MARK_UNDO_KEY, &self.marks.undo);
+        storage.set_string(FILTER_KEY, self.filter.label().to_owned());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1193,6 +1411,30 @@ mod test {
         assert_eq!(moved_index(Some(1), 3, Move::First), Some(0));
         assert_eq!(moved_index(Some(1), 3, Move::Last), Some(2));
         assert_eq!(moved_index(None, 0, Move::Last), None);
+    }
+
+    #[test]
+    fn closest_visible_file() {
+        let files = ["a", "b", "c", "d"].map(PathBuf::from);
+        let [a, b, c, d] = &files;
+        let closest = |current: &PathBuf, visible: &[_]| closest_file(&files, current, visible);
+
+        assert_eq!(closest(b, &[a, c, d]), Some(c));
+        assert_eq!(closest(d, &[a, b]), Some(b));
+        assert_eq!(closest(a, &[]), None);
+    }
+
+    #[test]
+    fn filters() {
+        let shown = |filter: Filter| [true, false].map(|marked| filter.accepts(marked));
+
+        assert_eq!(shown(Filter::All), [true, true]);
+        assert_eq!(shown(Filter::Marked), [true, false]);
+        assert_eq!(shown(Filter::Unmarked), [false, true]);
+        for filter in Filter::ALL {
+            assert_eq!(Filter::from_label(filter.label()), Some(filter));
+            assert_eq!(filter.next().next().next(), filter);
+        }
     }
 
     #[test]
