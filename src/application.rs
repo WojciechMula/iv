@@ -10,6 +10,7 @@ use crate::sort::SortBy;
 use egui::Key;
 use log::error;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io;
@@ -179,8 +180,8 @@ pub struct Application {
     /// Give the edit box focus when it's drawn for the first time.
     focus_path_input: bool,
     show_help: bool,
-    /// The file to move to the trash once the user confirms.
-    trash_request: Option<PathBuf>,
+    /// Files to move to the trash once the user confirms.
+    trash_request: Option<Vec<PathBuf>>,
     /// Wheel movement which hasn't added up to a whole line yet.
     wheel: f32,
     /// Scroll position of full size images, shared by all of them.
@@ -373,18 +374,43 @@ impl Application {
             .collect()
     }
 
+    /// Asks to move all listed files to the trash, when they're filtered by marks.
+    fn request_trash_listed(&mut self) {
+        if self.filter == Filter::All {
+            return;
+        }
+
+        let files: Vec<PathBuf> = self.visible_files().into_iter().cloned().collect();
+        if !files.is_empty() {
+            self.trash_request = Some(files);
+        }
+    }
+
     fn confirm_trash(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.trash_request.clone() else {
+        let Some(files) = &self.trash_request else {
             return;
         };
 
         let mut confirmed = false;
         let mut cancelled = false;
         let modal = egui::Modal::new(egui::Id::unique("trash")).show(ctx, |ui| {
-            ui.heading("Move to trash?");
+            match files.len() {
+                1 => ui.heading("Move to trash?"),
+                count => ui.heading(format!("Move {count} files to trash?")),
+            };
             ui.separator();
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            ui.label(monospace(name));
+            let height = ui.spacing().interact_size.y;
+            egui::ScrollArea::vertical().max_height(200.0).show_rows(
+                ui,
+                height,
+                files.len(),
+                |ui, rows| {
+                    for path in &files[rows] {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        ui.add(egui::Label::new(monospace(name)).truncate());
+                    }
+                },
+            );
             ui.separator();
             ui.horizontal(|ui| {
                 confirmed = ui.button("Move to trash (Enter)").clicked();
@@ -397,21 +423,30 @@ impl Application {
         if cancelled || modal.should_close() {
             self.trash_request = None;
         } else if confirmed || ctx.input(|i| i.key_pressed(Key::Enter)) {
-            self.trash_request = None;
-            self.trash_file(ctx, &path);
+            let files = self.trash_request.take().unwrap_or_default();
+            self.trash_files(ctx, &files);
         }
     }
 
-    /// Moves a listed file to the system trash. Its mark is kept, so a file
+    /// Moves listed files to the system trash. Their marks are kept, so a file
     /// restored from the trash is still marked.
-    fn trash_file(&mut self, ctx: &egui::Context, path: &Path) {
-        if let Err(err) = trash::delete(path) {
-            error!("Can't move '{}' to the trash: {err}", path.display());
-            return;
+    fn trash_files(&mut self, ctx: &egui::Context, paths: &[PathBuf]) {
+        let mut trashed = HashSet::new();
+        for path in paths {
+            match trash::delete(path) {
+                Ok(()) => {
+                    trashed.insert(path.as_path());
+                }
+                Err(err) => error!("Can't move '{}' to the trash: {err}", path.display()),
+            }
         }
 
-        if self.path.as_deref() == Some(path) {
-            match neighbor(&self.visible_files(), path).cloned() {
+        if let Some(current) = self.path.as_deref()
+            && trashed.contains(current)
+        {
+            let mut remaining = self.visible_files();
+            remaining.retain(|path| !trashed.contains(path.as_path()));
+            match closest_file(&self.files, current, &remaining).cloned() {
                 Some(next) => {
                     self.select(next);
                     self.scroll_to_selected = true;
@@ -419,15 +454,21 @@ impl Application {
                 None => self.path = None,
             }
         }
-        if self.prefetch.as_deref() == Some(path) {
+        if self
+            .prefetch
+            .as_deref()
+            .is_some_and(|path| trashed.contains(path))
+        {
             self.prefetch = None;
         }
 
-        self.files.retain(|file| file != path);
-        self.details.remove(path);
-        self.stamps.remove(path);
-        for original_size in [false, true] {
-            image_cache::forget(ctx, &image_uri(path, original_size));
+        self.files.retain(|file| !trashed.contains(file.as_path()));
+        for path in trashed {
+            self.details.remove(path);
+            self.stamps.remove(path);
+            for original_size in [false, true] {
+                image_cache::forget(ctx, &image_uri(path, original_size));
+            }
         }
         ctx.request_repaint();
     }
@@ -836,6 +877,9 @@ impl Application {
         let mut clear_marks = false;
         let mut undo = false;
         let mut trashed = None;
+        let mut trash_listed = false;
+        let bulk = (self.filter != Filter::All && !files.is_empty())
+            .then(|| format!("Move all {} to trash", self.filter.label()));
         let mut context_menu = |response: egui::Response, file: Option<&Path>| {
             response.context_menu(|ui| {
                 if let Some(file) = file {
@@ -843,6 +887,13 @@ impl Application {
                     if ui.add(button).clicked() {
                         trashed = Some(file.to_path_buf());
                     }
+                }
+                if let Some(label) = &bulk
+                    && ui.button(label).clicked()
+                {
+                    trash_listed = true;
+                }
+                if file.is_some() || bulk.is_some() {
                     ui.separator();
                 }
                 if ui.button("Clear marks").clicked() {
@@ -920,8 +971,13 @@ impl Application {
         if undo {
             self.undo_marks();
         }
-        if trashed.is_some() {
-            self.trash_request = trashed;
+        if let Some(path) = trashed {
+            self.trash_request = Some(vec![path]);
+            // The dialog is drawn in the following frame.
+            ui.ctx().request_repaint();
+        }
+        if trash_listed {
+            self.request_trash_listed();
             ui.ctx().request_repaint();
         }
     }
@@ -1241,16 +1297,6 @@ fn closest_file<'a>(
         .copied()
 }
 
-/// The file which follows `current`, or precedes it if it's the last one.
-fn neighbor<'a>(files: &[&'a PathBuf], current: &Path) -> Option<&'a PathBuf> {
-    let index = files.iter().position(|&file| file == current)?;
-    let following = files.get(index + 1);
-
-    following
-        .or_else(|| files.get(index.checked_sub(1)?))
-        .copied()
-}
-
 /// Index of the file to select, `None` if the list is empty. Stops at both ends.
 fn moved_index(current: Option<usize>, count: usize, step: Move) -> Option<usize> {
     let last = count.checked_sub(1)?;
@@ -1421,8 +1467,9 @@ impl eframe::App for Application {
                 self.undo_marks();
             }
 
-            if ctx.input(|i| i.key_pressed(Key::Delete) && i.modifiers.is_none()) {
-                self.trash_request = self.path.clone();
+            let (pressed, modifiers) = ctx.input(|i| (i.key_pressed(Key::Delete), i.modifiers));
+            if pressed && modifiers.is_none() {
+                self.trash_request = self.path.clone().map(|path| vec![path]);
             }
 
             for (key, step) in MOVE_KEYS {
@@ -1587,18 +1634,6 @@ mod test {
         assert_eq!(closest(b, &[a, c, d]), Some(c));
         assert_eq!(closest(d, &[a, b]), Some(b));
         assert_eq!(closest(a, &[]), None);
-    }
-
-    #[test]
-    fn neighbors() {
-        let files = ["a", "b", "c"].map(PathBuf::from);
-        let [a, b, c] = &files;
-        let list = [a, b, c];
-
-        assert_eq!(neighbor(&list, a), Some(b));
-        assert_eq!(neighbor(&list, c), Some(b));
-        assert_eq!(neighbor(&[a], a), None);
-        assert_eq!(neighbor(&list, Path::new("d")), None);
     }
 
     #[test]
