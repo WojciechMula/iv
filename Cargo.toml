@@ -12,3 +12,4 @@ egui_extras = { version = "0.37.0", features = ["image", "file", "gif", "webp"] 
 env_logger = "0.11.8"
 image = { version = "0.25.8", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 log = "0.4.28"
+ron = "0.12.3"

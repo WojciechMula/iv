@@ -1832,6 +1832,7 @@ dependencies = [
  "env_logger",
  "image",
  "log",
+ "ron",
 ]
 
 [[package]]

@@ -2,6 +2,8 @@ use crate::cr3;
 use crate::image_cache;
 use crate::image_cache::ImageCache;
 use crate::marks::Marks;
+use crate::recovery;
+use crate::recovery::Recovery;
 use crate::sort;
 use crate::sort::Details;
 use crate::sort::SortBy;
@@ -17,6 +19,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+/// Names the window and the directory of the saved state.
+pub const APP_ID: &str = "iv";
 const SHOW_DOTTED_KEY: &str = "show_dotted";
 const EXTENSIONS_KEY: &str = "extensions";
 const ORIGINAL_SIZE_KEY: &str = "original_size";
@@ -190,6 +194,8 @@ pub struct Application {
     /// The image expected to be selected next, until it's loaded.
     prefetch: Option<PathBuf>,
     prefetch_started: bool,
+    /// Copy of the unsaved state on the RAM disk, if there is one.
+    recovery: Option<Recovery>,
 }
 
 impl Application {
@@ -213,74 +219,67 @@ impl Application {
             Default::default()
         });
 
-        let show_dotted = cc
-            .storage
+        let (recovery, recovered) = open_recovery(cc.storage);
+        let saved: Option<&dyn eframe::Storage> = match &recovered {
+            Some(state) => Some(state),
+            None => cc.storage.map(|storage| storage as &dyn eframe::Storage),
+        };
+
+        let show_dotted = saved
             .and_then(|storage| storage.get_string(SHOW_DOTTED_KEY))
             .is_none_or(|value| value == "true");
 
-        let extensions = cc
-            .storage
+        let extensions = saved
             .and_then(|storage| storage.get_string(EXTENSIONS_KEY))
             .unwrap_or_else(|| DEFAULT_EXTENSIONS.to_owned());
 
-        let original_size = cc
-            .storage
+        let original_size = saved
             .and_then(|storage| storage.get_string(ORIGINAL_SIZE_KEY))
             .is_some_and(|value| value == "true");
 
-        let directory_rows = cc
-            .storage
+        let directory_rows = saved
             .and_then(|storage| storage.get_string(DIRECTORY_ROWS_KEY))
             .and_then(|value| value.parse().ok())
             .unwrap_or(DEFAULT_DIRECTORY_ROWS)
             .clamp(*DIRECTORY_ROWS_RANGE.start(), *DIRECTORY_ROWS_RANGE.end());
 
-        let selected = cc
-            .storage
+        let selected = saved
             .and_then(|storage| eframe::get_value(storage, SELECTED_KEY))
             .unwrap_or_default();
 
-        let mut history: Vec<PathBuf> = cc
-            .storage
+        let mut history: Vec<PathBuf> = saved
             .and_then(|storage| eframe::get_value(storage, HISTORY_KEY))
             .unwrap_or_default();
         remember_directory(&mut history, &dir);
 
         let marks = Marks {
-            files: cc
-                .storage
+            files: saved
                 .and_then(|storage| eframe::get_value(storage, MARKED_KEY))
                 .unwrap_or_default(),
-            undo: cc
-                .storage
+            undo: saved
                 .and_then(|storage| eframe::get_value(storage, MARK_UNDO_KEY))
                 .unwrap_or_default(),
         };
-        let filter = cc
-            .storage
+        let filter = saved
             .and_then(|storage| storage.get_string(FILTER_KEY))
             .and_then(|value| Filter::from_label(&value))
             .unwrap_or_default();
 
-        let cache_limit_mb = cc
-            .storage
+        let cache_limit_mb = saved
             .and_then(|storage| storage.get_string(CACHE_LIMIT_KEY))
             .and_then(|value| value.parse().ok())
             .unwrap_or(DEFAULT_CACHE_LIMIT_MB)
             .min(*CACHE_LIMIT_RANGE.end());
 
-        let sort_by = cc
-            .storage
+        let sort_by = saved
             .and_then(|storage| storage.get_string(SORT_BY_KEY))
             .and_then(|value| SortBy::from_label(&value))
             .unwrap_or_default();
-        let sort_ascending = cc
-            .storage
+        let sort_ascending = saved
             .and_then(|storage| storage.get_string(SORT_ASCENDING_KEY))
             .is_none_or(|value| value == "true");
 
-        let skip_empty = cc
-            .storage
+        let skip_empty = saved
             .and_then(|storage| storage.get_string(SKIP_EMPTY_KEY))
             .is_none_or(|value| value == "true");
 
@@ -317,6 +316,7 @@ impl Application {
             skip_empty,
             prefetch: None,
             prefetch_started: false,
+            recovery,
         };
         app.set_files(files);
 
@@ -329,6 +329,22 @@ impl Application {
         }
 
         app
+    }
+
+    /// Writes changes of the state to the RAM disk.
+    fn keep_copy(&mut self, ctx: &egui::Context) {
+        let Some(mut recovery) = self.recovery.take() else {
+            return;
+        };
+        recovery.update(ctx, || self.state());
+        self.recovery = Some(recovery);
+    }
+
+    /// Everything which gets saved.
+    fn state(&mut self) -> recovery::State {
+        let mut state = recovery::State::default();
+        eframe::App::save(self, &mut state);
+        state
     }
 
     /// Shows the file and remembers it for the current directory.
@@ -963,6 +979,42 @@ impl Application {
     }
 }
 
+/// Where eframe saves the state.
+pub fn disk_file() -> Option<PathBuf> {
+    Some(eframe::storage_dir(APP_ID)?.join("app.ron"))
+}
+
+/// Opens the RAM disk copy. Also returns the state left by a process which didn't
+/// end cleanly, if it's newer than the one on disk or the latter can't be read.
+fn open_recovery(
+    disk: Option<&dyn eframe::Storage>,
+) -> (Option<Recovery>, Option<recovery::State>) {
+    let base = Path::new(recovery::RAM_DISK);
+    if !base.is_dir() {
+        return (None, None);
+    }
+    let (recovery, found) = match Recovery::open(base) {
+        Ok(opened) => opened,
+        Err(err) => {
+            error!("Can't use '{}': {err}", base.display());
+            return (None, None);
+        }
+    };
+
+    let readable = disk.is_some_and(|disk| disk.get_string(EXTENSIONS_KEY).is_some());
+    let saved_at = disk_file()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .and_then(|metadata| metadata.modified().ok());
+    let recovered = found
+        .filter(|found| !readable || saved_at.is_none_or(|saved| saved < found.modified))
+        .map(|found| found.state);
+    if recovered.is_some() {
+        log::info!("Restored the state which wasn't saved to disk");
+    }
+
+    (Some(recovery), recovered)
+}
+
 /// What to load to show the image, either fitted to the view or in original size.
 fn image_uri(path: &Path, original_size: bool) -> String {
     let scheme = match has_extension(path, &["cr3".to_owned()]) {
@@ -1311,6 +1363,23 @@ impl eframe::App for Application {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+        self.keep_copy(ui.ctx());
+    }
+
+    /// Called after the last save to disk.
+    fn on_exit(&mut self) {
+        let state = self.state();
+        if let Some(recovery) = &mut self.recovery
+            && let Err(err) = recovery.write(state)
+        {
+            error!("Can't write the final state: {err}");
+        }
+    }
+}
+
+impl Application {
+    fn draw(&mut self, ui: &mut egui::Ui) {
         let previous = self.hovered.take();
 
         if let Some(path) = &self.path {
