@@ -205,6 +205,12 @@ pub struct Application {
 impl Application {
     pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        cc.egui_ctx.all_styles_mut(|style| {
+            style.scroll_animation = egui::style::ScrollAnimation::none();
+            style.animation_time = 0.0;
+            style.spacing.scroll.fade.size = 0.0;
+            style.spacing.scroll.fade.strength = 0.0;
+        });
         cc.egui_ctx
             .add_bytes_loader(std::sync::Arc::new(cr3::Cr3Loader::default()));
 
