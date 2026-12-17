@@ -45,7 +45,7 @@ const KEY_BINDINGS: [(&str, &str); 15] = [
     ("Up / Left / PgUp / Backspace", "Previous image"),
     ("Home", "First image"),
     ("End", "Last image"),
-    ("Mouse wheel", "Next/previous image, if it fits the view"),
+    ("Mouse wheel", "Next/previous image"),
     ("C", "Open or close the configuration"),
     ("L", "Show or hide the side panel"),
     ("H", "Switch the side panel between files and history"),
@@ -674,7 +674,11 @@ impl Application {
             .id_salt(("image", self.original_size))
             .auto_shrink(false)
             // Also drag with the mouse, by default it's only for touch screens.
-            .scroll_source(egui::scroll_area::ScrollSource::ALL);
+            // The wheel doesn't scroll, it selects images.
+            .scroll_source(egui::scroll_area::ScrollSource {
+                mouse_wheel: false,
+                ..egui::scroll_area::ScrollSource::ALL
+            });
         let stored = self.scroll_offset;
         if self.original_size {
             scroll_area = scroll_area.scroll_offset(stored);
@@ -687,8 +691,7 @@ impl Application {
 
             let draggable = overflows(size, view);
             let hovered = ui.rect_contains_pointer(ui.clip_rect());
-            // Otherwise the wheel scrolls the image.
-            if !draggable && hovered {
+            if hovered {
                 for lines in ui.input(|i| wheel_lines(&i.events)) {
                     moves.extend(wheel_move(&mut self.wheel, lines));
                 }
