@@ -773,6 +773,26 @@ impl Application {
         }
     }
 
+    /// Handles pasted text: a path to a supported file shows that file, any
+    /// other existing path just lists its directory; other text is ignored.
+    fn paste(&mut self, text: &str) {
+        let Some(input) = pasted_path(text) else {
+            return;
+        };
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let target = resolve_path(&input, &self.current_dir, home.as_deref());
+
+        if target.is_file() {
+            if has_extension(&target, &parse_extensions(&self.extensions)) {
+                self.go_to(&input);
+            } else if let Some(dir) = target.parent() {
+                self.change_directory(dir.to_path_buf());
+            }
+        } else if target.is_dir() {
+            self.change_directory(target);
+        }
+    }
+
     fn help(&mut self, ctx: &egui::Context) {
         let modal = egui::Modal::new(egui::Id::unique("help")).show(ctx, |ui| {
             ui.heading("Keyboard shortcuts");
@@ -1526,6 +1546,18 @@ fn resolve_path(input: &str, base: &Path, home: Option<&Path>) -> PathBuf {
     result
 }
 
+/// Extracts a path from pasted text: one line, optionally quoted or a
+/// "file://" URL, which is absolute or starts with "~".
+fn pasted_path(text: &str) -> Option<String> {
+    let text = text.trim();
+    let text = text
+        .strip_prefix("file://")
+        .unwrap_or(text)
+        .trim_matches(['"', '\'']);
+    let looks_like_path = text.starts_with('/') || text == "~" || text.starts_with("~/");
+    (looks_like_path && !text.contains('\n')).then(|| text.to_owned())
+}
+
 /// Moves the directory to the front of the history, without duplicates.
 fn remember_directory(history: &mut Vec<PathBuf>, dir: &Path) {
     history.retain(|path| path != dir);
@@ -1691,6 +1723,19 @@ impl eframe::App for Application {
         // Letters typed into a text field are not shortcuts.
         if ctx.egui_wants_keyboard_input() {
             return;
+        }
+
+        let pasted: Vec<String> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::Paste(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        });
+        for text in pasted {
+            self.paste(&text);
         }
 
         if ctx.input(|i| i.key_pressed(Key::C)) {
@@ -2076,6 +2121,16 @@ mod test {
         assert_eq!(resolve("/../.."), Path::new("/"));
         assert_eq!(resolve("~"), Path::new("/home/u"));
         assert_eq!(resolve("~/p"), Path::new("/home/u/p"));
+    }
+
+    #[test]
+    fn pasted_paths() {
+        assert_eq!(pasted_path(" /a/b.jpg\n").as_deref(), Some("/a/b.jpg"));
+        assert_eq!(pasted_path("'/a b/c'").as_deref(), Some("/a b/c"));
+        assert_eq!(pasted_path("file:///a/b").as_deref(), Some("/a/b"));
+        assert_eq!(pasted_path("~/p").as_deref(), Some("~/p"));
+        assert_eq!(pasted_path("hello"), None);
+        assert_eq!(pasted_path("/a\n/b"), None);
     }
 
     #[test]
