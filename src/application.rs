@@ -155,6 +155,19 @@ enum Area {
 /// Modification time and size of a file, to detect its changes.
 type Stamp = Option<(SystemTime, u64)>;
 
+/// State of the widget which asks for the name of a directory to create.
+struct NewDirectory {
+    id: egui::Id,
+    /// Where the widget is shown.
+    position: egui::Pos2,
+    /// The directory to create the new one in.
+    parent: PathBuf,
+    name: String,
+    /// Why the directory couldn't be created.
+    failure: Option<String>,
+    focus: bool,
+}
+
 pub struct Application {
     path: Option<PathBuf>,
     current_dir: PathBuf,
@@ -199,6 +212,8 @@ pub struct Application {
     show_overlay: bool,
     /// Files to move to the trash once the user confirms.
     trash_request: Option<Vec<PathBuf>>,
+    /// The floating widget for creating a directory, when it's open.
+    new_directory: Option<NewDirectory>,
     /// Wheel movement which hasn't added up to a whole line yet.
     wheel: f32,
     /// Scroll position of full size images, shared by all of them.
@@ -352,6 +367,7 @@ impl Application {
             rotations,
             show_overlay,
             trash_request: None,
+            new_directory: None,
             wheel: 0.0,
             scroll_offset: egui::Vec2::ZERO,
             cache: ImageCache::default(),
@@ -473,6 +489,74 @@ impl Application {
         } else if confirmed || ctx.input(|i| i.key_pressed(Key::Enter)) {
             let files = self.trash_request.take().unwrap_or_default();
             self.trash_files(ctx, &files);
+        }
+    }
+
+    /// Opens the widget for creating a directory in the current one.
+    fn start_new_directory(&mut self, position: egui::Pos2) {
+        self.new_directory = Some(NewDirectory {
+            id: egui::Id::unique("new directory"),
+            position,
+            parent: self.current_dir.clone(),
+            name: String::new(),
+            failure: None,
+            focus: true,
+        });
+    }
+
+    /// Draws the widget for creating a directory.
+    fn new_directory_widget(&mut self, ctx: &egui::Context) {
+        let Some(state) = &mut self.new_directory else {
+            return;
+        };
+
+        let name = state.name.trim().to_owned();
+        let problem = state
+            .failure
+            .clone()
+            .or_else(|| directory_name_problem(&state.parent, &name));
+        let mut create = false;
+        let cancel = ctx.input(|i| i.key_pressed(Key::Escape));
+
+        egui::Area::new(state.id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(state.position)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut state.name)
+                                .hint_text("Directory name")
+                                .desired_width(180.0),
+                        );
+                        if std::mem::take(&mut state.focus) {
+                            edit.request_focus();
+                        }
+                        if edit.changed() {
+                            state.failure = None;
+                        }
+                        let enter = edit.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter));
+                        let ready = !name.is_empty() && problem.is_none();
+                        let button = ui.add_enabled(ready, egui::Button::new("Create"));
+                        create = ready && (button.clicked() || enter);
+                    });
+                    if let Some(problem) = &problem {
+                        ui.colored_label(ui.visuals().error_fg_color, problem);
+                    }
+                });
+            });
+
+        if cancel {
+            self.new_directory = None;
+        } else if create {
+            let path = state.parent.join(&name);
+            match std::fs::create_dir(&path) {
+                Ok(()) => {
+                    self.new_directory = None;
+                    self.refresh(Area::Directories, ctx);
+                }
+                Err(err) => state.failure = Some(format!("Can't create it: {err}")),
+            }
         }
     }
 
@@ -908,6 +992,7 @@ impl Application {
             )
             .collect();
         let mut clicked = None;
+        let mut new_directory = None;
         let row_height = ui.spacing().interact_size.y;
         let rows = self.directory_rows as f32;
         // The same height no matter how many directories there are.
@@ -928,15 +1013,21 @@ impl Application {
                         };
                         let button = egui::Button::selectable(false, monospace(name)).truncate();
 
-                        if ui.add(button).clicked() {
+                        let response = ui.add(button);
+                        if response.clicked() {
                             clicked = Some(path.to_path_buf());
                         }
+                        response.context_menu(|ui| new_directory_item(ui, &mut new_directory));
                     }
                 });
             });
 
         if ui.rect_contains_pointer(output.inner_rect) {
             self.hovered = Some(Area::Directories);
+        }
+
+        if let Some(position) = new_directory {
+            self.start_new_directory(position);
         }
 
         if let Some(mut dir) = clicked {
@@ -961,6 +1052,7 @@ impl Application {
         let mut undo = false;
         let mut trashed = None;
         let mut trash_listed = false;
+        let mut new_directory = None;
         let bulk = (self.filter != Filter::All && !files.is_empty())
             .then(|| format!("Move all {} to trash", self.filter.label()));
         let mut context_menu = |response: egui::Response, file: Option<&Path>| {
@@ -979,6 +1071,8 @@ impl Application {
                 if file.is_some() || bulk.is_some() {
                     ui.separator();
                 }
+                new_directory_item(ui, &mut new_directory);
+                ui.separator();
                 if ui.button("Clear marks").clicked() {
                     clear_marks = true;
                 }
@@ -1047,6 +1141,9 @@ impl Application {
 
         if let Some(path) = clicked {
             self.select(path);
+        }
+        if let Some(position) = new_directory {
+            self.start_new_directory(position);
         }
         if clear_marks {
             self.clear_marks();
@@ -1558,6 +1655,30 @@ fn pasted_path(text: &str) -> Option<String> {
     (looks_like_path && !text.contains('\n')).then(|| text.to_owned())
 }
 
+/// The menu entry which opens the widget for creating a directory.
+fn new_directory_item(ui: &mut egui::Ui, position: &mut Option<egui::Pos2>) {
+    if ui.button("Create new directory").clicked() {
+        *position = ui.input(|i| i.pointer.latest_pos());
+        // The menu is gone by the next frame, which draws the widget.
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Why a directory with this name can't be created in `parent`, if it can't.
+fn directory_name_problem(parent: &Path, name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    if name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Some("Invalid name".to_owned());
+    }
+    match parent.join(name).symlink_metadata() {
+        Ok(meta) if meta.is_dir() => Some(format!("A directory '{name}' already exists")),
+        Ok(_) => Some(format!("A file '{name}' already exists")),
+        Err(_) => None,
+    }
+}
+
 /// Moves the directory to the front of the history, without duplicates.
 fn remember_directory(history: &mut Vec<PathBuf>, dir: &Path) {
     history.retain(|path| path != dir);
@@ -1708,7 +1829,7 @@ fn list_directory(dir: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
 impl eframe::App for Application {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // The confirmation handles its keys itself.
-        if self.trash_request.is_some() {
+        if self.trash_request.is_some() || self.new_directory.is_some() {
             return;
         }
 
@@ -1873,6 +1994,7 @@ impl Application {
             self.help(ui.ctx());
         }
         self.confirm_trash(ui.ctx());
+        self.new_directory_widget(ui.ctx());
 
         if self.show_config {
             egui::CentralPanel::default().show(ui, |ui| self.config(ui));
@@ -1884,6 +2006,18 @@ impl Application {
                 .resizable(true)
                 .default_size(250.0)
                 .show(ui, |ui| {
+                    // Under everything else, so that it menus the gaps between widgets.
+                    let mut new_directory = None;
+                    ui.interact(
+                        ui.max_rect(),
+                        ui.scope_id().with("panel menu"),
+                        egui::Sense::click(),
+                    )
+                    .context_menu(|ui| new_directory_item(ui, &mut new_directory));
+                    if let Some(position) = new_directory {
+                        self.start_new_directory(position);
+                    }
+
                     if self.show_history {
                         self.history(ui);
                         return;
@@ -2131,6 +2265,22 @@ mod test {
         assert_eq!(pasted_path("~/p").as_deref(), Some("~/p"));
         assert_eq!(pasted_path("hello"), None);
         assert_eq!(pasted_path("/a\n/b"), None);
+    }
+
+    #[test]
+    fn new_directory_names() {
+        let root = std::env::temp_dir().join(format!("iv-newdir-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("file"), "").unwrap();
+
+        assert_eq!(directory_name_problem(&root, ""), None);
+        assert_eq!(directory_name_problem(&root, "fresh"), None);
+        assert!(directory_name_problem(&root, "sub").is_some());
+        assert!(directory_name_problem(&root, "file").is_some());
+        assert!(directory_name_problem(&root, "a/b").is_some());
+        assert!(directory_name_problem(&root, "..").is_some());
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
