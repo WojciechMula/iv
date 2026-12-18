@@ -1123,21 +1123,18 @@ impl Application {
 
         let painter = ui.painter();
         let galley = painter.layout_job(text);
-        let padding = egui::vec2(4.0, 2.0);
         let corner = ui.max_rect().left_bottom() + egui::vec2(4.0, -4.0);
-        let size = galley.size() + 2.0 * padding;
-        let area = egui::Rect::from_min_size(corner - egui::vec2(0.0, size.y), size);
 
-        // Readable over both bright and dark images.
-        painter.rect_filled(area, 3.0, egui::Color32::from_black_alpha(160));
-        painter.galley(area.min + padding, galley, egui::Color32::WHITE);
-
-        area
+        label(painter, corner, galley)
     }
 
-    /// Draws the image; returns moves requested with the mouse wheel and
-    /// whether the image is still loading.
-    fn image(&mut self, ui: &mut egui::Ui, path: &Path) -> (Vec<Move>, bool) {
+    /// Draws the image; returns moves requested with the mouse wheel and the
+    /// state of loading.
+    fn image(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &Path,
+    ) -> (Vec<Move>, egui::load::TextureLoadResult) {
         let view = ui.available_size();
         // One image pixel per screen pixel, also on HiDPI screens.
         let scale = 1.0 / ui.ctx().pixels_per_point();
@@ -1176,12 +1173,10 @@ impl Application {
         }
 
         let mut background = None;
-        let mut loading = false;
+        // Replaced below, by the closure which is always called.
+        let mut load = Err(egui::load::LoadError::NotSupported);
         let output = scroll_area.show(ui, |ui| {
-            loading = matches!(
-                image.load_for_size(ui.ctx(), unturned_view),
-                Ok(egui::load::TexturePoll::Pending { .. })
-            );
+            load = image.load_for_size(ui.ctx(), unturned_view);
             let unturned = image
                 .load_and_calc_size(ui, unturned_view)
                 .unwrap_or(unturned_view);
@@ -1232,7 +1227,7 @@ impl Application {
             );
         }
 
-        (moves, loading)
+        (moves, load)
     }
 
     fn history(&mut self, ui: &mut egui::Ui) {
@@ -1338,6 +1333,53 @@ fn open_recovery(
 
 fn is_fullscreen(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+}
+
+/// Paints text on a background, readable over both bright and dark images.
+/// Returns the covered area.
+fn label(
+    painter: &egui::Painter,
+    left_bottom: egui::Pos2,
+    galley: std::sync::Arc<egui::Galley>,
+) -> egui::Rect {
+    let padding = egui::vec2(4.0, 2.0);
+    let size = galley.size() + 2.0 * padding;
+    let area = egui::Rect::from_min_size(left_bottom - egui::vec2(0.0, size.y), size);
+
+    painter.rect_filled(area, 3.0, egui::Color32::from_black_alpha(160));
+    painter.galley(area.min + padding, galley, egui::Color32::WHITE);
+
+    area
+}
+
+/// Describes the error; egui's message about an unknown format is unreadable.
+fn error_text(err: &egui::load::LoadError) -> String {
+    let text = err.to_string();
+    // It comes as a string, the format error is already formatted by egui.
+    if text.ends_with(r#"Some("`Unknown`")"#) {
+        "Unrecognized image format".to_owned()
+    } else {
+        text
+    }
+}
+
+/// Writes why the image can't be loaded in the lower left corner, or next to the
+/// overlay if it's there.
+fn load_error(ui: &egui::Ui, overlay: Option<egui::Rect>, err: &egui::load::LoadError) {
+    let corner = match overlay {
+        Some(area) => area.right_bottom() + egui::vec2(4.0, 0.0),
+        None => ui.max_rect().left_bottom() + egui::vec2(4.0, -4.0),
+    };
+    // Long messages are wrapped to stay in the view.
+    let width = ui.max_rect().right() - corner.x - 12.0;
+    let galley = ui.painter().layout(
+        error_text(err),
+        egui::TextStyle::Body.resolve(ui.style()),
+        ui.visuals().error_fg_color,
+        width,
+    );
+
+    label(ui.painter(), corner, galley);
 }
 
 /// Paints a small spinner in the lower left corner, or next to the overlay if
@@ -1831,11 +1873,13 @@ impl Application {
 
             match self.path.clone() {
                 Some(path) => {
-                    let loading;
-                    (moves, loading) = self.image(ui, &path);
+                    let load;
+                    (moves, load) = self.image(ui, &path);
                     let overlay = self.show_overlay.then(|| self.overlay(ui, &path));
-                    if loading {
-                        loading_spinner(ui, overlay);
+                    match load {
+                        Ok(egui::load::TexturePoll::Ready { .. }) => {}
+                        Ok(egui::load::TexturePoll::Pending { .. }) => loading_spinner(ui, overlay),
+                        Err(err) => load_error(ui, overlay, &err),
                     }
                 }
                 None => {
@@ -1905,6 +1949,19 @@ mod test {
         assert_eq!(closest(b, &[a, c, d]), Some(c));
         assert_eq!(closest(d, &[a, b]), Some(b));
         assert_eq!(closest(a, &[]), None);
+    }
+
+    #[test]
+    fn unknown_format_is_readable() {
+        // As egui_extras returns it for a file which is not an image.
+        let unknown = egui::load::LoadError::FormatNotSupported {
+            detected_format: Some("`Unknown`".to_owned()),
+        };
+        let err = egui::load::LoadError::Loading(unknown.to_string());
+        assert_eq!(error_text(&err), "Unrecognized image format");
+
+        let err = egui::load::LoadError::Loading("Format error decoding Jpeg".to_owned());
+        assert_eq!(error_text(&err), "Format error decoding Jpeg");
     }
 
     #[test]
