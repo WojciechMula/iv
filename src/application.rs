@@ -461,6 +461,9 @@ impl Application {
             plugins::PLACEHOLDERS
         ));
         let problems = plugins::problems(&self.plugins);
+        let warnings: Vec<Option<String>> = (0..self.plugins.len())
+            .map(|index| plugins::shortcut_warning(&self.plugins, index))
+            .collect();
         let mut remove = None;
         for (index, plugin) in self.plugins.iter_mut().enumerate() {
             ui.push_id(index, |ui| {
@@ -470,7 +473,12 @@ impl Application {
                         ui.text_edit_singleline(&mut plugin.name);
                         ui.end_row();
                         ui.label("Shortcut:");
-                        ui.text_edit_singleline(&mut plugin.shortcut);
+                        ui.horizontal(|ui| {
+                            ui.text_edit_singleline(&mut plugin.shortcut);
+                            if let Some(warning) = &warnings[index] {
+                                ui.colored_label(ui.visuals().warn_fg_color, warning);
+                            }
+                        });
                         ui.end_row();
                         ui.label("Command:");
                         ui.add(

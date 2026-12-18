@@ -71,7 +71,6 @@ pub fn save(path: &Path, plugins: &[Plugin]) -> io::Result<()> {
 /// Problems which make a list unfit for saving, one per plugin (empty if fine).
 pub fn problems(plugins: &[Plugin]) -> Vec<Option<String>> {
     let mut names = HashSet::new();
-    let mut shortcuts = HashSet::new();
     plugins
         .iter()
         .map(|plugin| {
@@ -84,17 +83,64 @@ pub fn problems(plugins: &[Plugin]) -> Vec<Option<String>> {
             if plugin.command.trim().is_empty() {
                 return Some("The command is empty".to_owned());
             }
-            if !plugin.shortcut.trim().is_empty() {
-                let Some(parsed) = parse_shortcut(&plugin.shortcut) else {
-                    return Some("Unknown shortcut, try for example Ctrl+Shift+E".to_owned());
-                };
-                if !shortcuts.insert((parsed.0, parsed.1)) {
-                    return Some("The shortcut is used by another plugin".to_owned());
-                }
+            if !plugin.shortcut.trim().is_empty() && parse_shortcut(&plugin.shortcut).is_none() {
+                return Some("Unknown shortcut, try for example Ctrl+Shift+E".to_owned());
             }
             None
         })
         .collect()
+}
+
+/// Shortcuts of the application, to warn about plugins taking them over.
+const BUILTIN_SHORTCUTS: [&str; 30] = [
+    "F1",
+    "Down",
+    "Right",
+    "PageDown",
+    "Space",
+    "Up",
+    "Left",
+    "PageUp",
+    "Backspace",
+    "Home",
+    "End",
+    "C",
+    "L",
+    "H",
+    "X",
+    "Z",
+    "]",
+    "[",
+    "F",
+    "I",
+    "S",
+    "Shift+S",
+    "Delete",
+    "M",
+    "Shift+M",
+    "U",
+    "Ctrl+Z",
+    "Enter",
+    "Escape",
+    "Ctrl+Shift+Z",
+];
+
+/// Tells whether the shortcut of the plugin is also used by another plugin or
+/// by the application. The plugin wins over the application, and the first
+/// plugin over the later ones.
+pub fn shortcut_warning(plugins: &[Plugin], index: usize) -> Option<String> {
+    let shortcut = parse_shortcut(&plugins[index].shortcut)?;
+    if plugins
+        .iter()
+        .enumerate()
+        .any(|(i, other)| i != index && parse_shortcut(&other.shortcut) == Some(shortcut))
+    {
+        return Some("Also used by another plugin".to_owned());
+    }
+    BUILTIN_SHORTCUTS
+        .iter()
+        .any(|builtin| parse_shortcut(builtin) == Some(shortcut))
+        .then(|| "Also a built-in shortcut, the plugin takes it over".to_owned())
 }
 
 /// Parses "Ctrl+Shift+E" and the like. Modifiers are case insensitive.
@@ -230,6 +276,30 @@ mod test {
     }
 
     #[test]
+    fn shortcut_collisions() {
+        let plugin = |shortcut: &str| Plugin {
+            shortcut: shortcut.to_owned(),
+            ..Default::default()
+        };
+        let list = [
+            plugin("F5"),
+            plugin("F5"),
+            plugin("S"),
+            plugin("Ctrl+S"),
+            plugin(""),
+        ];
+        let found: Vec<bool> = (0..list.len())
+            .map(|i| shortcut_warning(&list, i).is_some())
+            .collect();
+        assert_eq!(found, [true, true, true, false, false]);
+        assert!(
+            BUILTIN_SHORTCUTS
+                .iter()
+                .all(|s| parse_shortcut(s).is_some())
+        );
+    }
+
+    #[test]
     fn list_problems() {
         let plugin = |name: &str, shortcut: &str| Plugin {
             name: name.to_owned(),
@@ -246,7 +316,7 @@ mod test {
             plugin("d", ""),
         ];
         let found: Vec<bool> = problems(&list).iter().map(Option::is_some).collect();
-        assert_eq!(found, [false, true, true, true, true, false]);
+        assert_eq!(found, [false, true, false, true, true, false]);
     }
 
     #[test]
