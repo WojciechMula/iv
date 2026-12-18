@@ -1581,6 +1581,7 @@ fn plugin_items(ui: &mut egui::Ui, plugins: &[Plugin]) -> Option<usize> {
         return None;
     }
     ui.separator();
+    ui.label(egui::RichText::new("Plugins").italics());
     let mut clicked = None;
     for (index, plugin) in plugins.iter().enumerate() {
         let mut button = egui::Button::new(&plugin.name);
