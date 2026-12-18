@@ -2,6 +2,8 @@ use crate::cr3;
 use crate::image_cache;
 use crate::image_cache::ImageCache;
 use crate::marks::Marks;
+use crate::plugins;
+use crate::plugins::Plugin;
 use crate::recovery;
 use crate::recovery::Recovery;
 use crate::sort;
@@ -18,6 +20,7 @@ use std::ops::RangeInclusive;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::SystemTime;
 
 /// Names the window and the directory of the saved state.
@@ -234,6 +237,12 @@ pub struct Application {
     prefetch_started: bool,
     /// Copy of the unsaved state on the RAM disk, if there is one.
     recovery: Option<Recovery>,
+    /// User defined commands, kept in their own file.
+    plugins: Vec<Plugin>,
+    /// The plugins as they are in the file.
+    saved_plugins: Vec<Plugin>,
+    plugin_sender: mpsc::Sender<plugins::Finished>,
+    plugin_receiver: mpsc::Receiver<plugins::Finished>,
 }
 
 impl Application {
@@ -340,6 +349,16 @@ impl Application {
             .and_then(|storage| eframe::get_value(storage, ROTATIONS_KEY))
             .unwrap_or_default();
 
+        let saved_plugins = plugins_file()
+            .map(|file| {
+                plugins::load(&file).unwrap_or_else(|err| {
+                    error!("Can't read '{}': {err}", file.display());
+                    Vec::new()
+                })
+            })
+            .unwrap_or_default();
+        let (plugin_sender, plugin_receiver) = mpsc::channel();
+
         let mut app = Self {
             path: None,
             current_dir: dir,
@@ -380,6 +399,10 @@ impl Application {
             prefetch: None,
             prefetch_started: false,
             recovery,
+            plugins: saved_plugins.clone(),
+            saved_plugins,
+            plugin_sender,
+            plugin_receiver,
         };
         app.set_files(files);
 
@@ -392,6 +415,113 @@ impl Application {
         }
 
         app
+    }
+
+    /// Runs the plugin on the current image.
+    fn run_plugin(&mut self, ctx: &egui::Context, index: usize) {
+        let (Some(plugin), Some(file)) = (self.plugins.get(index), &self.path) else {
+            return;
+        };
+        let done = plugin
+            .wait
+            .then(|| (self.plugin_sender.clone(), ctx.clone()));
+        plugins::run(plugin, file, &self.current_dir, done);
+    }
+
+    /// Reloads the listings after the plugins which were waited for.
+    fn finish_plugins(&mut self, ctx: &egui::Context) {
+        let mut finished = false;
+        while let Ok(done) = self.plugin_receiver.try_recv() {
+            log::info!("Plugin '{}' finished", done.name);
+            finished = true;
+        }
+        if finished {
+            self.refresh(Area::Directories, ctx);
+            self.refresh(Area::Files, ctx);
+        }
+    }
+
+    /// Runs the plugin whose shortcut has been pressed.
+    fn plugin_shortcuts(&mut self, ctx: &egui::Context) {
+        let pressed = self.plugins.iter().position(|plugin| {
+            plugins::parse_shortcut(&plugin.shortcut)
+                .is_some_and(|(modifiers, key)| ctx.input_mut(|i| i.consume_key(modifiers, key)))
+        });
+        if let Some(index) = pressed {
+            self.run_plugin(ctx, index);
+        }
+    }
+
+    /// Lets the user edit the list of plugins and saves it when it's valid.
+    fn plugin_settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Plugins");
+        ui.label(format!(
+            "A command is run by the shell in the current directory. Placeholders: {}. \
+             Failures are only logged.",
+            plugins::PLACEHOLDERS
+        ));
+        let problems = plugins::problems(&self.plugins);
+        let mut remove = None;
+        for (index, plugin) in self.plugins.iter_mut().enumerate() {
+            ui.push_id(index, |ui| {
+                ui.group(|ui| {
+                    egui::Grid::new("plugin").num_columns(2).show(ui, |ui| {
+                        ui.label("Name:");
+                        ui.text_edit_singleline(&mut plugin.name);
+                        ui.end_row();
+                        ui.label("Shortcut:");
+                        ui.text_edit_singleline(&mut plugin.shortcut);
+                        ui.end_row();
+                        ui.label("Command:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut plugin.command)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.end_row();
+                    });
+                    ui.checkbox(
+                        &mut plugin.wait,
+                        "Wait for the command, then reload the files",
+                    );
+                    if let Some(problem) = &problems[index] {
+                        ui.colored_label(ui.visuals().error_fg_color, problem);
+                    }
+                    if ui.button("Remove").clicked() {
+                        remove = Some(index);
+                    }
+                });
+            });
+        }
+        if let Some(index) = remove {
+            self.plugins.remove(index);
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Add plugin").clicked() {
+                self.plugins.push(Plugin::default());
+            }
+            if ui.button("Reload from file").clicked()
+                && let Some(file) = plugins_file()
+            {
+                match plugins::load(&file) {
+                    Ok(list) => {
+                        self.plugins = list.clone();
+                        self.saved_plugins = list;
+                    }
+                    Err(err) => error!("Can't read '{}': {err}", file.display()),
+                }
+            }
+        });
+
+        if self.plugins != self.saved_plugins && problems.iter().all(Option::is_none) {
+            if let Some(file) = plugins_file() {
+                match plugins::save(&file, &self.plugins) {
+                    Ok(()) => self.saved_plugins = self.plugins.clone(),
+                    Err(err) => error!("Can't write '{}': {err}", file.display()),
+                }
+            }
+        } else if self.plugins != self.saved_plugins {
+            ui.label("Not saved until the problems are fixed.");
+        }
     }
 
     /// Writes changes of the state to the RAM disk.
@@ -1187,6 +1317,20 @@ impl Application {
             if ui.button(label).clicked() {
                 self.toggle_fullscreen(ui.ctx());
             }
+            if self.path.is_some() && !self.plugins.is_empty() {
+                ui.separator();
+                for index in 0..self.plugins.len() {
+                    let plugin = &self.plugins[index];
+                    let mut button = egui::Button::new(&plugin.name);
+                    if !plugin.shortcut.trim().is_empty() {
+                        button = button.shortcut_text(plugin.shortcut.trim());
+                    }
+                    if ui.add(button).clicked() {
+                        self.run_plugin(ui.ctx(), index);
+                        ui.close();
+                    }
+                }
+            }
         });
     }
 
@@ -1378,6 +1522,10 @@ impl Application {
     }
 
     fn config(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| self.settings(ui));
+    }
+
+    fn settings(&mut self, ui: &mut egui::Ui) {
         ui.heading("Configuration");
         ui.separator();
         ui.checkbox(&mut self.show_dotted, "Show dotted files");
@@ -1405,11 +1553,18 @@ impl Application {
         let in_use = image_cache::byte_size(ui.ctx()) / MEGABYTE;
         ui.label(format!("In use: {in_use} MB"));
         ui.separator();
+        self.plugin_settings(ui);
+        ui.separator();
 
         if ui.button("Close").clicked() {
             self.show_config = false;
         }
     }
+}
+
+/// Where the plugins are kept, next to the saved state.
+fn plugins_file() -> Option<PathBuf> {
+    Some(eframe::storage_dir(APP_ID)?.join(plugins::FILE_NAME))
 }
 
 /// Where eframe saves the state.
@@ -1868,6 +2023,8 @@ impl eframe::App for Application {
                 self.show_config = false;
             }
         } else {
+            self.plugin_shortcuts(ctx);
+
             if ctx.input(|i| i.key_pressed(Key::L)) {
                 self.show_files = !self.show_files;
             }
@@ -1984,6 +2141,7 @@ impl eframe::App for Application {
 impl Application {
     fn draw(&mut self, ui: &mut egui::Ui) {
         let previous = self.hovered.take();
+        self.finish_plugins(ui.ctx());
 
         if let Some(path) = &self.path {
             self.cache.used(image_uri(path, self.original_size));

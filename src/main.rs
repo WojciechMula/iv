@@ -3,6 +3,7 @@ mod cmdline;
 mod cr3;
 mod image_cache;
 mod marks;
+mod plugins;
 mod recovery;
 mod sort;
 
