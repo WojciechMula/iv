@@ -417,9 +417,9 @@ impl Application {
         app
     }
 
-    /// Runs the plugin on the current image.
-    fn run_plugin(&mut self, ctx: &egui::Context, index: usize) {
-        let (Some(plugin), Some(file)) = (self.plugins.get(index), &self.path) else {
+    /// Runs the plugin on the file.
+    fn run_plugin(&mut self, ctx: &egui::Context, index: usize, file: &Path) {
+        let Some(plugin) = self.plugins.get(index) else {
             return;
         };
         let done = plugin
@@ -447,8 +447,10 @@ impl Application {
             plugins::parse_shortcut(&plugin.shortcut)
                 .is_some_and(|(modifiers, key)| ctx.input_mut(|i| i.consume_key(modifiers, key)))
         });
-        if let Some(index) = pressed {
-            self.run_plugin(ctx, index);
+        if let Some(index) = pressed
+            && let Some(file) = self.path.clone()
+        {
+            self.run_plugin(ctx, index, &file);
         }
     }
 
@@ -1191,6 +1193,9 @@ impl Application {
         let mut trashed = None;
         let mut trash_listed = false;
         let mut new_directory = None;
+        let mut plugin_run: Option<(usize, PathBuf)> = None;
+        let current = self.path.clone();
+        let plugins = &self.plugins;
         let bulk = (self.filter != Filter::All && !files.is_empty())
             .then(|| format!("Move all {} to trash", self.filter.label()));
         let mut context_menu = |response: egui::Response, file: Option<&Path>| {
@@ -1210,6 +1215,12 @@ impl Application {
                     ui.separator();
                 }
                 new_directory_item(ui, &mut new_directory);
+                // On the clicked file, or on the shown image outside of the files.
+                if let Some(target) = file.map(Path::to_path_buf).or_else(|| current.clone())
+                    && let Some(index) = plugin_items(ui, plugins)
+                {
+                    plugin_run = Some((index, target));
+                }
                 ui.separator();
                 if ui.button("Clear marks").clicked() {
                     clear_marks = true;
@@ -1283,6 +1294,9 @@ impl Application {
         if let Some(position) = new_directory {
             self.start_new_directory(position);
         }
+        if let Some((index, file)) = plugin_run {
+            self.run_plugin(ui.ctx(), index, &file);
+        }
         if clear_marks {
             self.clear_marks();
         }
@@ -1325,19 +1339,10 @@ impl Application {
             if ui.button(label).clicked() {
                 self.toggle_fullscreen(ui.ctx());
             }
-            if self.path.is_some() && !self.plugins.is_empty() {
-                ui.separator();
-                for index in 0..self.plugins.len() {
-                    let plugin = &self.plugins[index];
-                    let mut button = egui::Button::new(&plugin.name);
-                    if !plugin.shortcut.trim().is_empty() {
-                        button = button.shortcut_text(plugin.shortcut.trim());
-                    }
-                    if ui.add(button).clicked() {
-                        self.run_plugin(ui.ctx(), index);
-                        ui.close();
-                    }
-                }
+            if let Some(file) = self.path.clone()
+                && let Some(index) = plugin_items(ui, &self.plugins)
+            {
+                self.run_plugin(ui.ctx(), index, &file);
             }
         });
     }
@@ -1568,6 +1573,26 @@ impl Application {
             self.show_config = false;
         }
     }
+}
+
+/// Adds the plugins to a context menu after a separator; returns the clicked one.
+fn plugin_items(ui: &mut egui::Ui, plugins: &[Plugin]) -> Option<usize> {
+    if plugins.is_empty() {
+        return None;
+    }
+    ui.separator();
+    let mut clicked = None;
+    for (index, plugin) in plugins.iter().enumerate() {
+        let mut button = egui::Button::new(&plugin.name);
+        if !plugin.shortcut.trim().is_empty() {
+            button = button.shortcut_text(plugin.shortcut.trim());
+        }
+        if ui.add(button).clicked() {
+            ui.close();
+            clicked = Some(index);
+        }
+    }
+    clicked
 }
 
 /// Where the plugins are kept, next to the saved state.
