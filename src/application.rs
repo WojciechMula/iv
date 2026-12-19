@@ -1341,7 +1341,10 @@ impl Application {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
                         egui::Tooltip::for_widget(&response)
                             .at_pointer()
-                            .show(|ui| ui.label(format!("{}: {name}", how.label())));
+                            .show(|ui| {
+                                let text = format!("{}: {name}", how.label());
+                                ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend))
+                            });
                     }
                     context_menu(response, Some(path));
                 }
