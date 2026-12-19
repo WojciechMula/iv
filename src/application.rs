@@ -1342,8 +1342,21 @@ impl Application {
                         egui::Tooltip::for_widget(&response)
                             .at_pointer()
                             .show(|ui| {
-                                let text = format!("{}: {name}", how.label());
-                                ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend))
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.add(
+                                        egui::Label::new(format!("{}: ", how.label()))
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                    );
+                                    let mut name = monospace(name);
+                                    if self.marks.contains(path) {
+                                        name = name.color(mark_color);
+                                    }
+                                    ui.add(
+                                        egui::Label::new(name)
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                    );
+                                });
                             });
                     }
                     context_menu(response, Some(path));
