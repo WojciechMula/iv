@@ -1182,11 +1182,19 @@ impl Application {
                             clicked = Some(path.to_path_buf());
                         }
                         // Files dropped here are moved into the directory.
-                        if response.dnd_hover_payload::<PathBuf>().is_some() {
+                        if let Some(file) = response.dnd_hover_payload::<PathBuf>() {
+                            // Red if the move would fail, because the name is taken.
+                            let taken = file
+                                .file_name()
+                                .is_some_and(|name| path.join(name).symlink_metadata().is_ok());
+                            let mut stroke = ui.visuals().selection.stroke;
+                            if taken {
+                                stroke.color = ui.visuals().error_fg_color;
+                            }
                             ui.painter().rect_stroke(
                                 response.rect,
                                 2.0,
-                                ui.visuals().selection.stroke,
+                                stroke,
                                 egui::StrokeKind::Inside,
                             );
                         }
