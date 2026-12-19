@@ -1182,7 +1182,9 @@ impl Application {
         let mut clicked = None;
         let mut moved: Option<(PathBuf, PathBuf)> = None;
         let mut transfer_marked: Option<(Transfer, PathBuf)> = None;
-        let has_marked = self.files.iter().any(|file| self.marks.contains(file));
+        // Only when the file list shows marked files.
+        let has_marked =
+            self.filter.accepts(true) && self.files.iter().any(|file| self.marks.contains(file));
         let how = Transfer::from_modifiers(ui.input(|i| i.modifiers));
         let mut new_directory = None;
         let row_height = ui.spacing().interact_size.y;
