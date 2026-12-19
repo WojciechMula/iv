@@ -716,25 +716,47 @@ impl Application {
         self.remove_listed(ctx, &trashed);
     }
 
-    /// Moves, copies or links the file into the directory, if nothing of that
-    /// name is there.
-    fn transfer_file(&mut self, ctx: &egui::Context, file: &Path, dir: &Path, how: Transfer) {
-        let Some(name) = file.file_name() else {
-            return;
-        };
-        if file.parent() == Some(dir) {
-            return;
+    /// Moves, copies or links the files into the directory, skipping those
+    /// which can't be, as there is a file of that name already.
+    fn transfer_files(
+        &mut self,
+        ctx: &egui::Context,
+        files: &[PathBuf],
+        dir: &Path,
+        how: Transfer,
+    ) {
+        let mut moved = HashSet::new();
+        for file in files {
+            let Some(name) = file.file_name() else {
+                continue;
+            };
+            if file.parent() == Some(dir) {
+                continue;
+            }
+            match transfer(how, file, &dir.join(name)) {
+                Ok(()) => {
+                    moved.insert(file.as_path());
+                }
+                Err(err) => error!(
+                    "Can't {} '{}' to '{}': {err}",
+                    how.verb(),
+                    file.display(),
+                    dir.display()
+                ),
+            }
         }
-        match transfer(how, file, &dir.join(name)) {
-            Ok(()) if how == Transfer::Move => self.remove_listed(ctx, &HashSet::from([file])),
-            Ok(()) => (),
-            Err(err) => error!(
-                "Can't {} '{}' to '{}': {err}",
-                how.verb(),
-                file.display(),
-                dir.display()
-            ),
+        if how == Transfer::Move {
+            self.remove_listed(ctx, &moved);
         }
+    }
+
+    /// Marked files of the current directory.
+    fn marked_files(&self) -> Vec<PathBuf> {
+        self.files
+            .iter()
+            .filter(|file| self.marks.contains(file))
+            .cloned()
+            .collect()
     }
 
     /// Forgets files which are gone from the current directory.
@@ -1159,6 +1181,8 @@ impl Application {
             .collect();
         let mut clicked = None;
         let mut moved: Option<(PathBuf, PathBuf)> = None;
+        let mut transfer_marked: Option<(Transfer, PathBuf)> = None;
+        let has_marked = self.files.iter().any(|file| self.marks.contains(file));
         let how = Transfer::from_modifiers(ui.input(|i| i.modifiers));
         let mut new_directory = None;
         let row_height = ui.spacing().interact_size.y;
@@ -1205,7 +1229,19 @@ impl Application {
                         if let Some(file) = response.dnd_release_payload::<PathBuf>() {
                             moved = Some((file.as_ref().clone(), path.to_path_buf()));
                         }
-                        response.context_menu(|ui| new_directory_item(ui, &mut new_directory));
+                        response.context_menu(|ui| {
+                            new_directory_item(ui, &mut new_directory);
+                            ui.separator();
+                            for how in [Transfer::Move, Transfer::Copy, Transfer::Link] {
+                                let label = format!("{} here all marked files", how.label());
+                                if ui
+                                    .add_enabled(has_marked, egui::Button::new(label))
+                                    .clicked()
+                                {
+                                    transfer_marked = Some((how, path.to_path_buf()));
+                                }
+                            }
+                        });
                     }
                 });
             });
@@ -1219,7 +1255,11 @@ impl Application {
         }
 
         if let Some((file, dir)) = moved {
-            self.transfer_file(ui.ctx(), &file, &dir, how);
+            self.transfer_files(ui.ctx(), &[file], &dir, how);
+        }
+        if let Some((how, dir)) = transfer_marked {
+            let files = self.marked_files();
+            self.transfer_files(ui.ctx(), &files, &dir, how);
         }
         if let Some(mut dir) = clicked {
             if self.skip_empty {
@@ -1688,7 +1728,7 @@ impl Transfer {
         match self {
             Self::Move => "Move",
             Self::Copy => "Copy",
-            Self::Link => "Link",
+            Self::Link => "Symlink",
         }
     }
 }
