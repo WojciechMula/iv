@@ -713,6 +713,29 @@ impl Application {
             }
         }
 
+        self.remove_listed(ctx, &trashed);
+    }
+
+    /// Moves the file into the directory, if nothing of that name is there.
+    fn move_file(&mut self, ctx: &egui::Context, file: &Path, dir: &Path) {
+        let Some(name) = file.file_name() else {
+            return;
+        };
+        if file.parent() == Some(dir) {
+            return;
+        }
+        match move_to_directory(file, &dir.join(name)) {
+            Ok(()) => self.remove_listed(ctx, &HashSet::from([file])),
+            Err(err) => error!(
+                "Can't move '{}' to '{}': {err}",
+                file.display(),
+                dir.display()
+            ),
+        }
+    }
+
+    /// Forgets files which are gone from the current directory.
+    fn remove_listed(&mut self, ctx: &egui::Context, trashed: &HashSet<&Path>) {
         if let Some(current) = self.path.as_deref()
             && trashed.contains(current)
         {
@@ -735,7 +758,7 @@ impl Application {
         }
 
         self.files.retain(|file| !trashed.contains(file.as_path()));
-        for path in trashed {
+        for &path in trashed {
             self.details.remove(path);
             self.stamps.remove(path);
             for original_size in [false, true] {
@@ -1132,6 +1155,7 @@ impl Application {
             )
             .collect();
         let mut clicked = None;
+        let mut moved: Option<(PathBuf, PathBuf)> = None;
         let mut new_directory = None;
         let row_height = ui.spacing().interact_size.y;
         let rows = self.directory_rows as f32;
@@ -1157,6 +1181,18 @@ impl Application {
                         if response.clicked() {
                             clicked = Some(path.to_path_buf());
                         }
+                        // Files dropped here are moved into the directory.
+                        if response.dnd_hover_payload::<PathBuf>().is_some() {
+                            ui.painter().rect_stroke(
+                                response.rect,
+                                2.0,
+                                ui.visuals().selection.stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if let Some(file) = response.dnd_release_payload::<PathBuf>() {
+                            moved = Some((file.as_ref().clone(), path.to_path_buf()));
+                        }
                         response.context_menu(|ui| new_directory_item(ui, &mut new_directory));
                     }
                 });
@@ -1170,6 +1206,9 @@ impl Application {
             self.start_new_directory(position);
         }
 
+        if let Some((file, dir)) = moved {
+            self.move_file(ui.ctx(), &file, &dir);
+        }
         if let Some(mut dir) = clicked {
             if self.skip_empty {
                 let up = Some(dir.as_path()) == self.current_dir.parent();
@@ -1264,7 +1303,9 @@ impl Application {
                     if self.marks.contains(path) {
                         text = text.color(mark_color);
                     }
-                    let mut button = egui::Button::selectable(selected, text).truncate();
+                    let mut button = egui::Button::selectable(selected, text)
+                        .truncate()
+                        .sense(egui::Sense::click_and_drag());
                     let details = self.details.get(path);
                     let column = match self.sort_by {
                         SortBy::Name | SortBy::Extension => None,
@@ -1278,6 +1319,17 @@ impl Application {
                     let response = ui.add(button);
                     if response.clicked() {
                         clicked = Some(path.clone());
+                    }
+                    // Drop it onto a directory to move it there.
+                    if response.drag_started() {
+                        response.dnd_set_drag_payload(path.clone());
+                    }
+                    if response.dragged() {
+                        egui::Tooltip::for_widget(&response)
+                            .at_pointer()
+                            .show(|ui| {
+                                ui.label(path.file_name().unwrap_or_default().to_string_lossy())
+                            });
                     }
                     context_menu(response, Some(path));
                 }
@@ -1572,6 +1624,26 @@ impl Application {
         if ui.button("Close").clicked() {
             self.show_config = false;
         }
+    }
+}
+
+/// Renames the file; copies it first if the target is on another file system.
+/// An existing target is never overwritten.
+fn move_to_directory(from: &Path, to: &Path) -> io::Result<()> {
+    if to.symlink_metadata().is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "a file of that name exists there",
+        ));
+    }
+    match std::fs::rename(from, to) {
+        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+            std::fs::copy(from, to)?;
+            std::fs::remove_file(from).inspect_err(|_| {
+                let _ = std::fs::remove_file(to);
+            })
+        }
+        result => result,
     }
 }
 
@@ -2283,6 +2355,27 @@ impl Application {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn moving_files() {
+        let base = std::env::temp_dir().join(format!("iv-move-{}", std::process::id()));
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let (a, b) = (src.join("a.jpg"), dst.join("a.jpg"));
+        std::fs::write(&a, "a").unwrap();
+
+        move_to_directory(&a, &b).unwrap();
+        assert!(!a.exists() && b.exists());
+
+        // An existing file is not overwritten.
+        std::fs::write(&a, "other").unwrap();
+        let err = move_to_directory(&a, &b).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "a");
+        assert!(a.exists());
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn recovery() {
