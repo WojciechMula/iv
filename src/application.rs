@@ -716,18 +716,21 @@ impl Application {
         self.remove_listed(ctx, &trashed);
     }
 
-    /// Moves the file into the directory, if nothing of that name is there.
-    fn move_file(&mut self, ctx: &egui::Context, file: &Path, dir: &Path) {
+    /// Moves, copies or links the file into the directory, if nothing of that
+    /// name is there.
+    fn transfer_file(&mut self, ctx: &egui::Context, file: &Path, dir: &Path, how: Transfer) {
         let Some(name) = file.file_name() else {
             return;
         };
         if file.parent() == Some(dir) {
             return;
         }
-        match move_to_directory(file, &dir.join(name)) {
-            Ok(()) => self.remove_listed(ctx, &HashSet::from([file])),
+        match transfer(how, file, &dir.join(name)) {
+            Ok(()) if how == Transfer::Move => self.remove_listed(ctx, &HashSet::from([file])),
+            Ok(()) => (),
             Err(err) => error!(
-                "Can't move '{}' to '{}': {err}",
+                "Can't {} '{}' to '{}': {err}",
+                how.verb(),
                 file.display(),
                 dir.display()
             ),
@@ -1156,6 +1159,7 @@ impl Application {
             .collect();
         let mut clicked = None;
         let mut moved: Option<(PathBuf, PathBuf)> = None;
+        let how = Transfer::from_modifiers(ui.input(|i| i.modifiers));
         let mut new_directory = None;
         let row_height = ui.spacing().interact_size.y;
         let rows = self.directory_rows as f32;
@@ -1215,7 +1219,7 @@ impl Application {
         }
 
         if let Some((file, dir)) = moved {
-            self.move_file(ui.ctx(), &file, &dir);
+            self.transfer_file(ui.ctx(), &file, &dir, how);
         }
         if let Some(mut dir) = clicked {
             if self.skip_empty {
@@ -1333,11 +1337,11 @@ impl Application {
                         response.dnd_set_drag_payload(path.clone());
                     }
                     if response.dragged() {
+                        let how = Transfer::from_modifiers(ui.input(|i| i.modifiers));
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
                         egui::Tooltip::for_widget(&response)
                             .at_pointer()
-                            .show(|ui| {
-                                ui.label(path.file_name().unwrap_or_default().to_string_lossy())
-                            });
+                            .show(|ui| ui.label(format!("{}: {name}", how.label())));
                     }
                     context_menu(response, Some(path));
                 }
@@ -1635,24 +1639,83 @@ impl Application {
     }
 }
 
-/// Renames the file; copies it first if the target is on another file system.
-/// An existing target is never overwritten.
-fn move_to_directory(from: &Path, to: &Path) -> io::Result<()> {
+/// What dropping a file onto a directory does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Transfer {
+    Move,
+    /// Held with Ctrl.
+    Copy,
+    /// A relative symbolic link; held with Shift.
+    Link,
+}
+
+impl Transfer {
+    fn from_modifiers(modifiers: egui::Modifiers) -> Self {
+        if modifiers.ctrl {
+            Self::Copy
+        } else if modifiers.shift {
+            Self::Link
+        } else {
+            Self::Move
+        }
+    }
+
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Move => "move",
+            Self::Copy => "copy",
+            Self::Link => "link",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Move => "Move",
+            Self::Copy => "Copy",
+            Self::Link => "Link",
+        }
+    }
+}
+
+/// Moves (renaming, or copying first if the target is on another file system),
+/// copies or links the file. An existing target is never overwritten.
+fn transfer(how: Transfer, from: &Path, to: &Path) -> io::Result<()> {
     if to.symlink_metadata().is_ok() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "a file of that name exists there",
         ));
     }
-    match std::fs::rename(from, to) {
-        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
-            std::fs::copy(from, to)?;
-            std::fs::remove_file(from).inspect_err(|_| {
-                let _ = std::fs::remove_file(to);
-            })
+    match how {
+        Transfer::Move => match std::fs::rename(from, to) {
+            Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+                std::fs::copy(from, to)?;
+                std::fs::remove_file(from).inspect_err(|_| {
+                    let _ = std::fs::remove_file(to);
+                })
+            }
+            result => result,
+        },
+        Transfer::Copy => std::fs::copy(from, to).map(drop),
+        Transfer::Link => {
+            let base = to.parent().unwrap_or(Path::new(""));
+            std::os::unix::fs::symlink(relative_path(base, from), to)
         }
-        result => result,
     }
+}
+
+/// The path to `target` from the directory `base`; both must be absolute and
+/// are compared as written, without resolving symbolic links.
+fn relative_path(base: &Path, target: &Path) -> PathBuf {
+    let base: Vec<_> = base.components().collect();
+    let target: Vec<_> = target.components().collect();
+    let common = base.iter().zip(&target).take_while(|(a, b)| a == b).count();
+    let mut result = PathBuf::new();
+    for _ in common..base.len() {
+        result.push("..");
+    }
+    result.extend(&target[common..]);
+    result
 }
 
 /// Adds the plugins to a context menu after a separator; returns the clicked one.
@@ -2373,16 +2436,39 @@ mod test {
         let (a, b) = (src.join("a.jpg"), dst.join("a.jpg"));
         std::fs::write(&a, "a").unwrap();
 
-        move_to_directory(&a, &b).unwrap();
+        transfer(Transfer::Move, &a, &b).unwrap();
         assert!(!a.exists() && b.exists());
 
         // An existing file is not overwritten.
         std::fs::write(&a, "other").unwrap();
-        let err = move_to_directory(&a, &b).unwrap_err();
+        let err = transfer(Transfer::Move, &a, &b).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "a");
         assert!(a.exists());
+
+        // Copying and linking keep the original.
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let copy = sub.join("a.jpg");
+        transfer(Transfer::Copy, &a, &copy).unwrap();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "other");
+        let link = dst.join("b.jpg");
+        std::fs::rename(&a, src.join("b.jpg")).unwrap();
+        transfer(Transfer::Link, &src.join("b.jpg"), &link).unwrap();
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            Path::new("../src/b.jpg")
+        );
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "other");
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn relative_paths() {
+        let rel = |base, target| relative_path(Path::new(base), Path::new(target));
+        assert_eq!(rel("/a/b", "/a/c/x.jpg"), Path::new("../c/x.jpg"));
+        assert_eq!(rel("/a", "/a/c/x.jpg"), Path::new("c/x.jpg"));
+        assert_eq!(rel("/a/b/c", "/x.jpg"), Path::new("../../../x.jpg"));
     }
 
     #[test]
