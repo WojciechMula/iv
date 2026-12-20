@@ -48,6 +48,7 @@ const MEGABYTE: usize = 1024 * 1024;
 const SORT_BY_KEY: &str = "sort_by";
 const SORT_ASCENDING_KEY: &str = "sort_ascending";
 const SKIP_EMPTY_KEY: &str = "skip_empty";
+const NEXT_AFTER_MARK_KEY: &str = "next_after_mark";
 /// Stops skipping in case symbolic links form a cycle.
 const MAX_SKIPPED: usize = 64;
 const DEFAULT_DIRECTORY_ROWS: usize = 10;
@@ -233,6 +234,8 @@ pub struct Application {
     sort_ascending: bool,
     /// Pass through directories which only lead to another one.
     skip_empty: bool,
+    /// Select the next file after marking or unmarking one.
+    next_after_mark: bool,
     /// The image expected to be selected next, until it's loaded.
     prefetch: Option<PathBuf>,
     prefetch_started: bool,
@@ -352,6 +355,10 @@ impl Application {
             .and_then(|storage| storage.get_string(SKIP_EMPTY_KEY))
             .is_none_or(|value| value == "true");
 
+        let next_after_mark = saved
+            .and_then(|storage| storage.get_string(NEXT_AFTER_MARK_KEY))
+            .is_none_or(|value| value == "true");
+
         let show_overlay = saved
             .and_then(|storage| storage.get_string(SHOW_OVERLAY_KEY))
             .is_some_and(|value| value == "true");
@@ -407,6 +414,7 @@ impl Application {
             sort_by,
             sort_ascending,
             skip_empty,
+            next_after_mark,
             prefetch: None,
             prefetch_started: false,
             recovery,
@@ -810,7 +818,15 @@ impl Application {
         };
 
         self.marks.toggle(&self.current_dir, path);
-        self.keep_selection_visible();
+        let still_visible = self
+            .path
+            .as_ref()
+            .is_some_and(|current| self.visible_files().contains(&current));
+        if self.next_after_mark && still_visible {
+            self.move_selection(Move::Next);
+        } else {
+            self.keep_selection_visible();
+        }
     }
 
     fn set_filter(&mut self, filter: Filter) {
@@ -1679,6 +1695,10 @@ impl Application {
             &mut self.skip_empty,
             "Skip directories with no images and a single subdirectory",
         );
+        ui.checkbox(
+            &mut self.next_after_mark,
+            "Select the next file after marking or unmarking",
+        );
         ui.label("Supported extensions (comma separated):");
         ui.text_edit_singleline(&mut self.extensions);
         if ui.button("Restore default extensions").clicked() {
@@ -2361,6 +2381,7 @@ impl eframe::App for Application {
         eframe::set_value(storage, ROTATIONS_KEY, &self.rotations);
         storage.set_string(SHOW_OVERLAY_KEY, self.show_overlay.to_string());
         storage.set_string(SKIP_EMPTY_KEY, self.skip_empty.to_string());
+        storage.set_string(NEXT_AFTER_MARK_KEY, self.next_after_mark.to_string());
         eframe::set_value(storage, SELECTED_KEY, &self.selected);
         storage.set_string(
             LAST_DIR_KEY,
