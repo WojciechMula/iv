@@ -31,6 +31,7 @@ const ORIGINAL_SIZE_KEY: &str = "original_size";
 const DIRECTORY_ROWS_KEY: &str = "directory_rows";
 const SELECTED_KEY: &str = "selected";
 const HISTORY_KEY: &str = "history";
+const LAST_DIR_KEY: &str = "last_dir";
 const HISTORY_LIMIT: usize = 100;
 const MARKED_KEY: &str = "marked";
 const MARK_UNDO_KEY: &str = "mark_undo";
@@ -257,26 +258,36 @@ impl Application {
         cc.egui_ctx
             .add_bytes_loader(std::sync::Arc::new(cr3::Cr3Loader::default()));
 
-        // A directory is listed; a file is shown along with its siblings.
+        let (recovery, recovered) = open_recovery(cc.storage);
+        let saved: Option<&dyn eframe::Storage> = match &recovered {
+            Some(state) => Some(state),
+            None => cc.storage.map(|storage| storage as &dyn eframe::Storage),
+        };
+
+        // A directory is listed; a file is shown along with its siblings. Without
+        // a path the last visited directory is used, or home if it's gone.
         let (dir, path) = match path {
             Some(path) if path.is_dir() => (path, None),
             Some(path) => (
                 path.parent().map(Path::to_path_buf).unwrap_or_default(),
                 Some(path),
             ),
-            None => (std::env::current_dir().unwrap_or_default(), None),
+            None => (
+                saved
+                    .and_then(|storage| storage.get_string(LAST_DIR_KEY))
+                    .map(PathBuf::from)
+                    .filter(|dir| dir.is_dir())
+                    .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_default(),
+                None,
+            ),
         };
 
         let (directories, files) = list_directory(&dir).unwrap_or_else(|err| {
             error!("Can't list '{}': {err}", dir.display());
             Default::default()
         });
-
-        let (recovery, recovered) = open_recovery(cc.storage);
-        let saved: Option<&dyn eframe::Storage> = match &recovered {
-            Some(state) => Some(state),
-            None => cc.storage.map(|storage| storage as &dyn eframe::Storage),
-        };
 
         let show_dotted = saved
             .and_then(|storage| storage.get_string(SHOW_DOTTED_KEY))
@@ -2351,6 +2362,10 @@ impl eframe::App for Application {
         storage.set_string(SHOW_OVERLAY_KEY, self.show_overlay.to_string());
         storage.set_string(SKIP_EMPTY_KEY, self.skip_empty.to_string());
         eframe::set_value(storage, SELECTED_KEY, &self.selected);
+        storage.set_string(
+            LAST_DIR_KEY,
+            self.current_dir.to_string_lossy().into_owned(),
+        );
         eframe::set_value(storage, HISTORY_KEY, &self.history);
         eframe::set_value(storage, MARKED_KEY, &self.marks.files);
         eframe::set_value(storage, MARK_UNDO_KEY, &self.marks.undo);
