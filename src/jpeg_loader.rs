@@ -4,19 +4,29 @@
 //! once more to egui's pixels: two more passes over the whole image, each
 //! with a buffer of its own. Here the decoder writes the pixels directly, which
 //! takes half the time with images of 20 megapixels.
+//!
+//! Images fitted to the window don't need all the pixels, and uploading them to
+//! the GPU is the slowest part. Those are asked for with `FIT_SCHEME`: they are
+//! scaled down to the size of the monitor, still with the size of the original
+//! reported, so nothing changes on the screen.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use egui::load::{BytesPoll, ImageLoadResult, ImageLoader, ImagePoll, LoadError, SizeHint};
-use egui::{Color32, ColorImage};
+use egui::{Color32, ColorImage, Vec2};
+use fast_image_resize::images::{Image, ImageRef};
+use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::cr3;
+
+/// A URI scheme followed by a path of a JPEG file, for an image scaled down to the monitor.
+pub const FIT_SCHEME: &str = "jpeg-fit://";
 
 type Entry = Poll<Result<Arc<ColorImage>, String>>;
 
@@ -27,8 +37,22 @@ pub struct JpegLoader {
     cache: Arc<Mutex<HashMap<String, Entry>>>,
 }
 
+/// Where the bytes of the image come from: the URI itself, or the file for `FIT_SCHEME`.
+fn bytes_uri(uri: &str) -> String {
+    match uri.strip_prefix(FIT_SCHEME) {
+        Some(path) => format!("file://{path}"),
+        None => uri.to_owned(),
+    }
+}
+
+/// The URI of the image read from the file, which `uri` is made of.
+pub fn source_uri(uri: &str) -> Option<String> {
+    uri.starts_with(FIT_SCHEME).then(|| bytes_uri(uri))
+}
+
 /// Can the URI point to a JPEG image?
 fn is_jpeg_uri(uri: &str) -> bool {
+    let uri = &bytes_uri(uri);
     match uri.strip_prefix("file://") {
         Some(path) => {
             let lowercase = path.to_lowercase();
@@ -60,7 +84,7 @@ impl ImageLoader for JpegLoader {
             None => (),
         }
 
-        let bytes = match ctx.try_load_bytes(uri)? {
+        let bytes = match ctx.try_load_bytes(&bytes_uri(uri))? {
             BytesPoll::Ready { bytes, .. } => bytes,
             BytesPoll::Pending { size } => return Ok(ImagePoll::Pending { size }),
         };
@@ -68,11 +92,19 @@ impl ImageLoader for JpegLoader {
         cache.insert(uri.to_owned(), Poll::Pending);
         drop(cache);
 
+        // The longest side the monitor can show, in pixels.
+        let limit = if uri.starts_with(FIT_SCHEME) {
+            ctx.input(|input| input.viewport().monitor_size)
+                .map(|size| (size.x.max(size.y) * ctx.pixels_per_point()).ceil() as usize)
+        } else {
+            None
+        };
+
         let cache = Arc::clone(&self.cache);
         let uri = uri.to_owned();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = decode(&bytes).map(Arc::new);
+            let result = decode(&bytes, limit).map(Arc::new);
             // Unless forgotten in the meantime.
             if let Some(entry) = cache.lock().unwrap().get_mut(&uri) {
                 *entry = Poll::Ready(result);
@@ -104,8 +136,9 @@ impl ImageLoader for JpegLoader {
     }
 }
 
-/// Decodes the image and turns it as the EXIF data says.
-fn decode(jpeg: &[u8]) -> Result<ColorImage, String> {
+/// Decodes the image and turns it as the EXIF data says. If `limit` is given,
+/// the longest side of the result is at most that many pixels.
+fn decode(jpeg: &[u8], limit: Option<usize>) -> Result<ColorImage, String> {
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
     decoder.decode_headers().map_err(|err| err.to_string())?;
@@ -118,7 +151,54 @@ fn decode(jpeg: &[u8]) -> Result<ColorImage, String> {
         .decode_into(bytemuck::cast_slice_mut(&mut pixels))
         .map_err(|err| err.to_string())?;
 
-    Ok(oriented(ColorImage::new(size, pixels), orientation(jpeg)))
+    let mut image = ColorImage::new(size, pixels);
+    if let Some(limit) = limit
+        && limit > 0
+        && size[0].max(size[1]) > limit
+    {
+        // Before turning, which is faster with fewer pixels.
+        image = scaled_down(&image, limit)?;
+    }
+
+    let orientation = orientation(jpeg);
+    let mut image = oriented(image, orientation);
+    // What the image would be without scaling.
+    image.source_size = if orientation >= 5 {
+        Vec2::new(size[1] as f32, size[0] as f32)
+    } else {
+        Vec2::new(size[0] as f32, size[1] as f32)
+    };
+
+    Ok(image)
+}
+
+/// The image with its longest side shrunk to `limit` pixels.
+fn scaled_down(image: &ColorImage, limit: usize) -> Result<ColorImage, String> {
+    let [width, height] = image.size;
+    let ratio = limit as f64 / width.max(height) as f64;
+    let scaled = |side: usize| ((side as f64 * ratio).round() as usize).max(1);
+    let size = [scaled(width), scaled(height)];
+
+    let error = |err: &dyn std::fmt::Display| err.to_string();
+    let source = ImageRef::new(
+        width as u32,
+        height as u32,
+        bytemuck::cast_slice(&image.pixels),
+        PixelType::U8x4,
+    )
+    .map_err(|err| error(&err))?;
+    let mut target = Image::new(size[0] as u32, size[1] as u32, PixelType::U8x4);
+    // Averages the pixels which become one, unlike what the GPU does when it
+    // paints such a large image small.
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+    Resizer::new()
+        .resize(&source, &mut target, &options)
+        .map_err(|err| error(&err))?;
+
+    Ok(ColorImage::new(
+        size,
+        bytemuck::cast_slice(target.buffer()).to_vec(),
+    ))
 }
 
 /// EXIF orientation of the image, 1 (as it is) if there's none.
@@ -275,7 +355,7 @@ mod test {
             Some(8),
         ] {
             let jpeg = jpeg(orientation);
-            let ours = decode(&jpeg).unwrap();
+            let ours = decode(&jpeg, None).unwrap();
             let stock = egui_extras::image::load_image_bytes(&jpeg).unwrap();
 
             assert_eq!(ours.size, stock.size, "orientation {orientation:?}");
@@ -285,8 +365,8 @@ mod test {
 
     #[test]
     fn sides_are_swapped_for_a_quarter_turn() {
-        assert_eq!(decode(&jpeg(Some(1))).unwrap().size, [37, 21]);
-        assert_eq!(decode(&jpeg(Some(6))).unwrap().size, [21, 37]);
+        assert_eq!(decode(&jpeg(Some(1)), None).unwrap().size, [37, 21]);
+        assert_eq!(decode(&jpeg(Some(6)), None).unwrap().size, [21, 37]);
     }
 
     #[test]
@@ -306,9 +386,105 @@ mod test {
     }
 
     #[test]
+    fn large_images_are_scaled_down_but_keep_their_size() {
+        // The sides are 37 and 21 pixels.
+        let image = decode(&jpeg(None), Some(20)).unwrap();
+        assert_eq!(image.size, [20, 11]);
+        assert_eq!(image.source_size, Vec2::new(37.0, 21.0));
+
+        // Turned: the original size is the turned one.
+        let image = decode(&jpeg(Some(6)), Some(20)).unwrap();
+        assert_eq!(image.size, [11, 20]);
+        assert_eq!(image.source_size, Vec2::new(21.0, 37.0));
+
+        // Not enlarged, and the size is unchanged if it fits.
+        let image = decode(&jpeg(None), Some(100)).unwrap();
+        assert_eq!(image.size, [37, 21]);
+        assert_eq!(image.source_size, Vec2::new(37.0, 21.0));
+    }
+
+    /// Loads the image through egui, on a monitor of the given size. Returns
+    /// the size shown and the size of the texture.
+    fn through_egui(uri: &str, monitor: Option<Vec2>) -> (Vec2, [usize; 2]) {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        ctx.add_image_loader(Arc::new(JpegLoader::default()));
+
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .monitor_size = monitor;
+
+        for _ in 0..1000 {
+            let mut shown = None;
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                if let Ok(egui::load::TexturePoll::Ready { texture }) =
+                    ui.ctx()
+                        .try_load_texture(uri, Default::default(), egui::SizeHint::default())
+                {
+                    shown = Some(texture.size);
+                }
+            });
+            output.textures_delta.clear();
+
+            if let Some(shown) = shown {
+                let allocated = ctx
+                    .tex_manager()
+                    .read()
+                    .allocated()
+                    .find(|(_, texture)| texture.name == uri)
+                    .map(|(_, texture)| texture.size)
+                    .unwrap();
+                return (shown, allocated);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("{uri} not loaded");
+    }
+
+    #[test]
+    fn fitted_images_have_the_size_of_the_monitor() {
+        let dir = std::env::temp_dir().join(format!("iv-jpeg-fit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.jpg");
+        std::fs::write(&path, jpeg(None)).unwrap();
+        let fit = format!("{FIT_SCHEME}{}", path.display());
+        let plain = format!("file://{}", path.display());
+
+        let (shown, allocated) = through_egui(&fit, Some(Vec2::new(20.0, 10.0)));
+        assert_eq!(shown, Vec2::new(37.0, 21.0));
+        assert_eq!(allocated, [20, 11]);
+
+        // Not fitted, or the monitor is unknown: all the pixels.
+        assert_eq!(
+            through_egui(&plain, Some(Vec2::new(20.0, 10.0))).1,
+            [37, 21]
+        );
+        assert_eq!(through_egui(&fit, None).1, [37, 21]);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scaling_keeps_the_picture() {
+        // A flat color stays the same.
+        let flat = ColorImage::new([64, 40], vec![Color32::from_rgb(200, 100, 50); 64 * 40]);
+        let small = scaled_down(&flat, 16).unwrap();
+        assert_eq!(small.size, [16, 10]);
+        assert!(
+            small
+                .pixels
+                .iter()
+                .all(|&pixel| pixel == Color32::from_rgb(200, 100, 50))
+        );
+    }
+
+    #[test]
     fn broken_data_is_an_error() {
-        assert!(decode(b"\xff\xd8\xff\xe1\x00").is_err());
-        assert!(decode(&jpeg(None)[..100]).is_err());
+        assert!(decode(b"\xff\xd8\xff\xe1\x00", None).is_err());
+        assert!(decode(&jpeg(None)[..100], None).is_err());
     }
 
     #[test]
@@ -317,6 +493,13 @@ mod test {
         assert!(is_jpeg_uri("file:///a/b.jpeg"));
         assert!(is_jpeg_uri("cr3:///a/b.CR3"));
         assert!(is_jpeg_uri("cr3-preview:///a/b.CR3"));
+        assert!(is_jpeg_uri("jpeg-fit:///a/b.jpg"));
+        assert!(!is_jpeg_uri("jpeg-fit:///a/b.png"));
+        assert_eq!(
+            source_uri("jpeg-fit:///a/b.jpg").as_deref(),
+            Some("file:///a/b.jpg")
+        );
+        assert_eq!(source_uri("file:///a/b.jpg"), None);
         assert!(!is_jpeg_uri("file:///a/b.png"));
         assert!(!is_jpeg_uri("https://a/b.jpg"));
     }

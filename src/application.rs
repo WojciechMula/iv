@@ -1,6 +1,7 @@
 use crate::cr3;
 use crate::image_cache;
 use crate::image_cache::ImageCache;
+use crate::jpeg_loader;
 use crate::marks::Marks;
 use crate::plugins;
 use crate::plugins::Plugin;
@@ -1958,6 +1959,10 @@ fn image_uri(path: &Path, original_size: bool) -> String {
     let scheme = match has_extension(path, &["cr3".to_owned()]) {
         true if original_size => cr3::SCHEME,
         true => cr3::PREVIEW_SCHEME,
+        // Fitted to the window, it doesn't need the pixels the screen can't show.
+        false if !original_size && has_extension(path, &["jpg".to_owned(), "jpeg".to_owned()]) => {
+            jpeg_loader::FIT_SCHEME
+        }
         false => "file://",
     };
 

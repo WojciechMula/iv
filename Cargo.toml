@@ -11,6 +11,7 @@ ctrlc = { version = "3.5.4", features = ["termination"] }
 eframe = { version = "0.37.0", features = ["persistence"] }
 egui = "0.37.0"
 egui_extras = { version = "0.37.0", features = ["image", "file", "gif", "webp"] }
+fast_image_resize = { version = "6.2.0", features = ["rayon"] }
 env_logger = "0.11.8"
 image = { version = "0.25.8", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 log = "0.4.28"

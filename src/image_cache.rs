@@ -1,5 +1,7 @@
 //! Keeps the memory taken by egui's image loaders within a limit.
 
+use crate::jpeg_loader;
+
 /// Images given to egui, in the order of their last use.
 #[derive(Default)]
 pub struct ImageCache {
@@ -77,6 +79,10 @@ pub fn forget(ctx: &egui::Context, uri: &str) {
 
     for frame in frames {
         ctx.forget_image(&frame);
+    }
+    // Scaled images are made of the file loaded under its own URI.
+    if let Some(source) = jpeg_loader::source_uri(uri) {
+        ctx.forget_image(&source);
     }
     ctx.forget_image(uri);
 }
