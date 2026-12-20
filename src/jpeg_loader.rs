@@ -50,6 +50,11 @@ pub fn source_uri(uri: &str) -> Option<String> {
     uri.starts_with(FIT_SCHEME).then(|| bytes_uri(uri))
 }
 
+/// Is it a JPEG image shown in original size, which is painted in tiles?
+pub fn is_tiled(uri: &str) -> bool {
+    uri.starts_with(cr3::SCHEME) || (uri.starts_with("file://") && is_jpeg_uri(uri))
+}
+
 /// Can the URI point to a JPEG image?
 fn is_jpeg_uri(uri: &str) -> bool {
     let uri = &bytes_uri(uri);
@@ -485,6 +490,15 @@ mod test {
     fn broken_data_is_an_error() {
         assert!(decode(b"\xff\xd8\xff\xe1\x00", None).is_err());
         assert!(decode(&jpeg(None)[..100], None).is_err());
+    }
+
+    #[test]
+    fn original_size_images_are_tiled() {
+        assert!(is_tiled("file:///a/b.jpg"));
+        assert!(is_tiled("cr3:///a/b.CR3"));
+        assert!(!is_tiled("file:///a/b.png"));
+        assert!(!is_tiled("cr3-preview:///a/b.CR3"));
+        assert!(!is_tiled("jpeg-fit:///a/b.jpg"));
     }
 
     #[test]

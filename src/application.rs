@@ -10,6 +10,7 @@ use crate::recovery::Recovery;
 use crate::sort;
 use crate::sort::Details;
 use crate::sort::SortBy;
+use crate::tiles::Tiles;
 use egui::Key;
 use log::error;
 use std::collections::HashMap;
@@ -248,6 +249,8 @@ pub struct Application {
     saved_plugins: Vec<Plugin>,
     plugin_sender: mpsc::Sender<plugins::Finished>,
     plugin_receiver: mpsc::Receiver<plugins::Finished>,
+    /// Textures of the image shown in original size, as it is painted in tiles.
+    tiles: Tiles,
 }
 
 impl Application {
@@ -427,6 +430,7 @@ impl Application {
             saved_plugins,
             plugin_sender,
             plugin_receiver,
+            tiles: Tiles::default(),
         };
         app.set_files(files);
 
@@ -1562,7 +1566,7 @@ impl Application {
         &mut self,
         ui: &mut egui::Ui,
         path: &Path,
-    ) -> (Vec<Move>, egui::load::TextureLoadResult) {
+    ) -> (Vec<Move>, Result<bool, egui::load::LoadError>) {
         let view = ui.available_size();
         // One image pixel per screen pixel, also on HiDPI screens.
         let scale = 1.0 / ui.ctx().pixels_per_point();
@@ -1572,7 +1576,13 @@ impl Application {
         // The view as seen by the image before it's turned.
         let unturned_view = turned(view, turns);
         // A small one is painted in the corner instead.
-        let mut image = egui::Image::new(uri)
+        // A large image is painted in tiles, which take only the pixels.
+        if !jpeg_loader::is_tiled(&uri) {
+            self.tiles = Tiles::default();
+        }
+        let tiled = jpeg_loader::is_tiled(&uri)
+            .then(|| ui.ctx().try_load_image(&uri, egui::SizeHint::default()));
+        let mut image = egui::Image::new(uri.clone())
             .fit_to_original_size(scale)
             .show_loading_spinner(false);
         if preview {
@@ -1604,24 +1614,49 @@ impl Application {
         // Replaced below, by the closure which is always called.
         let mut load = Err(egui::load::LoadError::NotSupported);
         let output = scroll_area.show(ui, |ui| {
-            load = image.load_for_size(ui.ctx(), unturned_view);
-            let unturned = image
-                .load_and_calc_size(ui, unturned_view)
-                .unwrap_or(unturned_view);
+            let unturned = match &tiled {
+                Some(Ok(egui::load::ImagePoll::Ready { image })) => {
+                    load = Ok(true);
+                    egui::vec2(image.size[0] as f32, image.size[1] as f32) * scale
+                }
+                Some(Ok(egui::load::ImagePoll::Pending { .. })) => {
+                    load = Ok(false);
+                    unturned_view
+                }
+                Some(Err(err)) => {
+                    load = Err(err.clone());
+                    unturned_view
+                }
+                None => {
+                    load = image
+                        .load_for_size(ui.ctx(), unturned_view)
+                        .map(|poll| matches!(poll, egui::load::TexturePoll::Ready { .. }));
+                    image
+                        .load_and_calc_size(ui, unturned_view)
+                        .unwrap_or(unturned_view)
+                }
+            };
             // The size on screen.
             let size = turned(unturned, turns);
             let (area, response) = ui.allocate_exact_size(size.max(view), egui::Sense::click());
             background = Some(response);
             let rect = egui::Rect::from_center_size(area.center(), unturned);
-            if turns == 0 {
-                ui.put(rect, image);
-            } else {
-                // Not `put`, which skips the image if the rectangle before the
-                // turn is out of view.
-                let angle = f32::from(turns) * std::f32::consts::FRAC_PI_2;
-                image
-                    .rotate(angle, egui::Vec2::splat(0.5))
-                    .paint_at(ui, rect);
+            let angle = f32::from(turns) * std::f32::consts::FRAC_PI_2;
+            match &tiled {
+                Some(Ok(egui::load::ImagePoll::Ready { image })) => {
+                    self.tiles.paint(ui, &uri, image, rect, angle);
+                }
+                Some(_) => {}
+                None if turns == 0 => {
+                    ui.put(rect, image);
+                }
+                None => {
+                    // Not `put`, which skips the image if the rectangle before the
+                    // turn is out of view.
+                    image
+                        .rotate(angle, egui::Vec2::splat(0.5))
+                        .paint_at(ui, rect);
+                }
             }
 
             let draggable = overflows(size, view);
@@ -2494,8 +2529,8 @@ impl Application {
                     (moves, load) = self.image(ui, &path);
                     let overlay = self.show_overlay.then(|| self.overlay(ui, &path));
                     match load {
-                        Ok(egui::load::TexturePoll::Ready { .. }) => {}
-                        Ok(egui::load::TexturePoll::Pending { .. }) => loading_spinner(ui, overlay),
+                        Ok(true) => {}
+                        Ok(false) => loading_spinner(ui, overlay),
                         Err(err) => load_error(ui, overlay, &err),
                     }
                 }

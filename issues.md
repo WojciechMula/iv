@@ -17,3 +17,7 @@ does then has not been tested.
 Possible fix: scale such images down while decoding, to at most
 `ctx.input(|i| i.max_texture_side)`, or split them into several textures to keep
 the full size.
+
+JPEG images are no longer affected: in original size they are painted in tiles
+of 512 pixels, and fitted to the window they are scaled down to the size of
+the monitor. Other formats (PNG, WebP, GIF and so on) still are.

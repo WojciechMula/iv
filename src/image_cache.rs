@@ -44,6 +44,12 @@ pub fn prefetch(ctx: &egui::Context, uri: &str) -> bool {
     } else {
         uri
     };
+    // Tiled images get textures when they are shown, only the pixels are needed.
+    if jpeg_loader::is_tiled(uri) {
+        let poll = ctx.try_load_image(uri, egui::SizeHint::default());
+        return !matches!(poll, Ok(egui::load::ImagePoll::Pending { .. }));
+    }
+
     let poll = ctx.try_load_texture(uri, Default::default(), egui::SizeHint::default());
 
     !matches!(poll, Ok(egui::load::TexturePoll::Pending { .. }))

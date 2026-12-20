@@ -7,6 +7,7 @@ mod marks;
 mod plugins;
 mod recovery;
 mod sort;
+mod tiles;
 
 use application::APP_ID;
 use application::Application;
