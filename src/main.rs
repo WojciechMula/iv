@@ -2,6 +2,7 @@ mod application;
 mod cmdline;
 mod cr3;
 mod image_cache;
+mod jpeg_loader;
 mod marks;
 mod plugins;
 mod recovery;

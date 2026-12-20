@@ -260,6 +260,10 @@ impl Application {
         });
         cc.egui_ctx
             .add_bytes_loader(std::sync::Arc::new(cr3::Cr3Loader::default()));
+        // After the one of egui_extras, so it's asked first.
+        cc.egui_ctx.add_image_loader(std::sync::Arc::new(
+            crate::jpeg_loader::JpegLoader::default(),
+        ));
 
         let (recovery, recovered) = open_recovery(cc.storage);
         let saved: Option<&dyn eframe::Storage> = match &recovered {

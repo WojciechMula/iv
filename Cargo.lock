@@ -1837,6 +1837,7 @@ dependencies = [
 name = "iv"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "chrono",
  "clap",
  "ctrlc",
@@ -1850,6 +1851,7 @@ dependencies = [
  "serde",
  "toml",
  "trash",
+ "zune-jpeg",
 ]
 
 [[package]]
