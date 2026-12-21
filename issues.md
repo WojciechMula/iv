@@ -21,3 +21,6 @@ the full size.
 JPEG images are no longer affected: in original size they are painted in tiles
 of 512 pixels, and fitted to the window they are scaled down to the size of
 the monitor. Other formats (PNG, WebP, GIF and so on) still are.
+
+JPEG XL images (`jxl_loader.rs`) are affected too: they are decoded whole into
+one texture, with no tiling and no scaling down for images fitted to the window.

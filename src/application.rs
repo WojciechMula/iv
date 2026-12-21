@@ -55,7 +55,7 @@ const NEXT_AFTER_MARK_KEY: &str = "next_after_mark";
 const MAX_SKIPPED: usize = 64;
 const DEFAULT_DIRECTORY_ROWS: usize = 10;
 const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
-const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif, webp, cr3";
+const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif, webp, jxl, cr3";
 
 /// Keys listed in the help window; keep in sync with the handling of input.
 const KEY_BINDINGS: [(&str, &str); 23] = [
@@ -267,6 +267,9 @@ impl Application {
         // After the one of egui_extras, so it's asked first.
         cc.egui_ctx.add_image_loader(std::sync::Arc::new(
             crate::jpeg_loader::JpegLoader::default(),
+        ));
+        cc.egui_ctx.add_image_loader(std::sync::Arc::new(
+            crate::jxl_loader::JxlLoader::default(),
         ));
 
         let (recovery, recovered) = open_recovery(cc.storage);
