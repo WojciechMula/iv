@@ -51,6 +51,14 @@ const SORT_BY_KEY: &str = "sort_by";
 const SORT_ASCENDING_KEY: &str = "sort_ascending";
 const SKIP_EMPTY_KEY: &str = "skip_empty";
 const NEXT_AFTER_MARK_KEY: &str = "next_after_mark";
+/// Distances the arrow keys scroll the image by in fullscreen, in screen pixels.
+const SCROLL_STEP_KEY: &str = "scroll_step";
+const LARGE_SCROLL_STEP_KEY: &str = "large_scroll_step";
+const PRECISE_SCROLL_STEP_KEY: &str = "precise_scroll_step";
+const DEFAULT_SCROLL_STEP: u32 = 50;
+const DEFAULT_LARGE_SCROLL_STEP: u32 = 200;
+const DEFAULT_PRECISE_SCROLL_STEP: u32 = 1;
+const SCROLL_STEP_RANGE: RangeInclusive<u32> = 1..=10000;
 /// Stops skipping in case symbolic links form a cycle.
 const MAX_SKIPPED: usize = 64;
 const DEFAULT_DIRECTORY_ROWS: usize = 10;
@@ -58,7 +66,7 @@ const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
 const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif, webp, jxl, cr3";
 
 /// Keys listed in the help window; keep in sync with the handling of input.
-const KEY_BINDINGS: [(&str, &str); 23] = [
+const KEY_BINDINGS: [(&str, &str); 26] = [
     ("F1", "Show or close this help"),
     ("Down / Right / PgDown / Space", "Next image"),
     ("Up / Left / PgUp / Backspace", "Previous image"),
@@ -73,6 +81,9 @@ const KEY_BINDINGS: [(&str, &str); 23] = [
     ("]", "Rotate the image left"),
     ("[", "Rotate the image right"),
     ("F", "Enter or leave fullscreen"),
+    ("Arrows in fullscreen", "Scroll the image"),
+    ("Ctrl + arrows in fullscreen", "Scroll by a large step"),
+    ("Shift + arrows in fullscreen", "Scroll precisely"),
     ("I", "Show or hide the position and name of the image"),
     ("S", "Sort by the next criterion"),
     ("Shift + S", "Switch between ascending and descending order"),
@@ -138,6 +149,15 @@ enum Move {
     Last,
 }
 
+/// Arrow keys and the directions they scroll in.
+const SCROLL_KEYS: [(Key, egui::Vec2); 4] = [
+    (Key::ArrowLeft, egui::vec2(-1.0, 0.0)),
+    (Key::ArrowRight, egui::vec2(1.0, 0.0)),
+    (Key::ArrowUp, egui::vec2(0.0, -1.0)),
+    (Key::ArrowDown, egui::vec2(0.0, 1.0)),
+];
+
+/// The arrows among them scroll the image instead in fullscreen.
 const MOVE_KEYS: [(Key, Move); 10] = [
     (Key::ArrowDown, Move::Next),
     (Key::ArrowRight, Move::Next),
@@ -225,6 +245,13 @@ pub struct Application {
     wheel: f32,
     /// Scroll position of full size images, shared by all of them.
     scroll_offset: egui::Vec2,
+    /// How far the image shown last in original size can be scrolled.
+    scroll_max: egui::Vec2,
+    scroll_step: u32,
+    /// Used with Ctrl.
+    large_scroll_step: u32,
+    /// Used with Shift.
+    precise_scroll_step: u32,
     cache: ImageCache,
     /// Memory allowed for images, in megabytes.
     cache_limit_mb: usize,
@@ -268,9 +295,8 @@ impl Application {
         cc.egui_ctx.add_image_loader(std::sync::Arc::new(
             crate::jpeg_loader::JpegLoader::default(),
         ));
-        cc.egui_ctx.add_image_loader(std::sync::Arc::new(
-            crate::jxl_loader::JxlLoader::default(),
-        ));
+        cc.egui_ctx
+            .add_image_loader(std::sync::Arc::new(crate::jxl_loader::JxlLoader::default()));
 
         let (recovery, recovered) = open_recovery(cc.storage);
         let saved: Option<&dyn eframe::Storage> = match &recovered {
@@ -374,6 +400,17 @@ impl Application {
             .and_then(|storage| storage.get_string(SHOW_OVERLAY_KEY))
             .is_some_and(|value| value == "true");
 
+        let step = |key, default: u32| {
+            saved
+                .and_then(|storage| storage.get_string(key))
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(default)
+                .clamp(*SCROLL_STEP_RANGE.start(), *SCROLL_STEP_RANGE.end())
+        };
+        let scroll_step = step(SCROLL_STEP_KEY, DEFAULT_SCROLL_STEP);
+        let large_scroll_step = step(LARGE_SCROLL_STEP_KEY, DEFAULT_LARGE_SCROLL_STEP);
+        let precise_scroll_step = step(PRECISE_SCROLL_STEP_KEY, DEFAULT_PRECISE_SCROLL_STEP);
+
         let rotations = saved
             .and_then(|storage| eframe::get_value(storage, ROTATIONS_KEY))
             .unwrap_or_default();
@@ -418,6 +455,10 @@ impl Application {
             new_directory: None,
             wheel: 0.0,
             scroll_offset: egui::Vec2::ZERO,
+            scroll_max: egui::Vec2::ZERO,
+            scroll_step,
+            large_scroll_step,
+            precise_scroll_step,
             cache: ImageCache::default(),
             cache_limit_mb,
             total_memory_mb,
@@ -1489,6 +1530,41 @@ impl Application {
         }
     }
 
+    /// Scrolls an image shown in original size with the arrow keys.
+    fn scroll_with_keys(&mut self, ctx: &egui::Context) {
+        // A fitted image has nothing to scroll.
+        if !self.original_size {
+            return;
+        }
+
+        let (direction, modifiers) = ctx.input(|i| {
+            let direction = SCROLL_KEYS
+                .iter()
+                .fold(egui::Vec2::ZERO, |sum, &(key, direction)| {
+                    sum + direction * i.num_presses(key) as f32
+                });
+            (direction, i.modifiers)
+        });
+        if modifiers.alt {
+            return;
+        }
+        let step = if modifiers.shift {
+            self.precise_scroll_step
+        } else if modifiers.command {
+            self.large_scroll_step
+        } else {
+            self.scroll_step
+        };
+        // Steps are in screen pixels, offsets in points.
+        let delta = direction * step as f32 / ctx.pixels_per_point();
+
+        let (stored, max) = (self.scroll_offset, self.scroll_max);
+        self.scroll_offset = egui::vec2(
+            scrolled_offset(stored.x, delta.x, max.x),
+            scrolled_offset(stored.y, delta.y, max.y),
+        );
+    }
+
     /// The context menu of the image area.
     fn image_menu(&mut self, response: &egui::Response) {
         response.context_menu(|ui| {
@@ -1687,6 +1763,7 @@ impl Application {
         if self.original_size {
             let max = (output.content_size - output.inner_rect.size()).max(egui::Vec2::ZERO);
             let shown = output.state.clamped_offset();
+            self.scroll_max = max;
             self.scroll_offset = egui::vec2(
                 kept_offset(stored.x, shown.x, max.x),
                 kept_offset(stored.y, shown.y, max.y),
@@ -1750,6 +1827,17 @@ impl Application {
         ui.horizontal(|ui| {
             ui.label("Directory list height (rows):");
             ui.add(egui::DragValue::new(&mut self.directory_rows).range(DIRECTORY_ROWS_RANGE));
+        });
+        ui.label("Arrow keys scroll the image in fullscreen by (pixels):");
+        ui.horizontal(|ui| {
+            for (label, step) in [
+                ("Arrow:", &mut self.scroll_step),
+                ("Ctrl + arrow:", &mut self.large_scroll_step),
+                ("Shift + arrow:", &mut self.precise_scroll_step),
+            ] {
+                ui.label(label);
+                ui.add(egui::DragValue::new(step).range(SCROLL_STEP_RANGE));
+            }
         });
         ui.horizontal(|ui| {
             ui.label("Image cache limit (MB):");
@@ -2203,6 +2291,17 @@ fn turned(size: egui::Vec2, turns: u8) -> egui::Vec2 {
     }
 }
 
+/// Scroll offset along one axis after moving by `delta`. The stored one may
+/// exceed `max`, as it's shared by images, so moving starts from what is shown.
+fn scrolled_offset(stored: f32, delta: f32, max: f32) -> f32 {
+    // Keep it for other images if this one can't be scrolled.
+    if delta == 0.0 || max <= 0.0 {
+        return stored;
+    }
+
+    (stored.min(max) + delta).clamp(0.0, max)
+}
+
 /// Whether an image of this size needs scrolling. Scaling to the view can exceed
 /// it by a rounding error, so differences below half a point don't count.
 fn overflows(size: egui::Vec2, view: egui::Vec2) -> bool {
@@ -2401,8 +2500,13 @@ impl eframe::App for Application {
                 self.trash_request = self.path.clone().map(|path| vec![path]);
             }
 
+            let fullscreen = is_fullscreen(ctx);
+            if fullscreen {
+                self.scroll_with_keys(ctx);
+            }
             for (key, step) in MOVE_KEYS {
-                if ctx.input(|i| i.key_pressed(key)) {
+                let scrolls = fullscreen && SCROLL_KEYS.iter().any(|&(arrow, _)| arrow == key);
+                if !scrolls && ctx.input(|i| i.key_pressed(key)) {
                     self.move_selection(step);
                 }
             }
@@ -2429,6 +2533,12 @@ impl eframe::App for Application {
         storage.set_string(SHOW_OVERLAY_KEY, self.show_overlay.to_string());
         storage.set_string(SKIP_EMPTY_KEY, self.skip_empty.to_string());
         storage.set_string(NEXT_AFTER_MARK_KEY, self.next_after_mark.to_string());
+        storage.set_string(SCROLL_STEP_KEY, self.scroll_step.to_string());
+        storage.set_string(LARGE_SCROLL_STEP_KEY, self.large_scroll_step.to_string());
+        storage.set_string(
+            PRECISE_SCROLL_STEP_KEY,
+            self.precise_scroll_step.to_string(),
+        );
         eframe::set_value(storage, SELECTED_KEY, &self.selected);
         storage.set_string(
             LAST_DIR_KEY,
@@ -2735,6 +2845,18 @@ mod test {
         // The user scrolled.
         assert_eq!(kept_offset(300.0, 320.0, 500.0), 320.0);
         assert_eq!(kept_offset(300.0, 80.0, 100.0), 80.0);
+    }
+
+    #[test]
+    fn keyboard_scrolling() {
+        assert_eq!(scrolled_offset(10.0, 50.0, 100.0), 60.0);
+        assert_eq!(scrolled_offset(80.0, 50.0, 100.0), 100.0);
+        assert_eq!(scrolled_offset(10.0, -50.0, 100.0), 0.0);
+        // Starts from the clamped offset which is shown.
+        assert_eq!(scrolled_offset(300.0, -1.0, 100.0), 99.0);
+        // Nothing to do along this axis.
+        assert_eq!(scrolled_offset(300.0, 0.0, 100.0), 300.0);
+        assert_eq!(scrolled_offset(300.0, 50.0, 0.0), 300.0);
     }
 
     #[test]
