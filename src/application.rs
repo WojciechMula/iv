@@ -1048,6 +1048,12 @@ impl Application {
             format!("{} ({count})", filter.label())
         };
 
+        // With all files listed, also tell how many of them are marked.
+        let mut selected = with_count(filter);
+        if filter == Filter::All && marked > 0 {
+            selected = format!("{selected}, {}", with_count(Filter::Marked));
+        }
+
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("sort by")
                 .selected_text(by.label())
@@ -1061,7 +1067,7 @@ impl Application {
             ui.selectable_value(&mut ascending, false, "⬇")
                 .on_hover_text("Descending");
             egui::ComboBox::from_id_salt("filter")
-                .selected_text(with_count(filter))
+                .selected_text(selected)
                 .show_ui(ui, |ui| {
                     for option in Filter::ALL {
                         ui.selectable_value(&mut filter, option, with_count(option));
