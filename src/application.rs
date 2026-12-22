@@ -66,13 +66,14 @@ const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
 const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif, webp, jxl, cr3";
 
 /// Keys listed in the help window; keep in sync with the handling of input.
-const KEY_BINDINGS: [(&str, &str); 26] = [
+const KEY_BINDINGS: [(&str, &str); 27] = [
     ("F1", "Show or close this help"),
     ("Down / Right / PgDown / Space", "Next image"),
     ("Up / Left / PgUp / Backspace", "Previous image"),
     ("Home", "First image"),
     ("End", "Last image"),
     ("Mouse wheel", "Next/previous image"),
+    ("Double click", "Original size around the clicked point"),
     ("C", "Open or close the configuration"),
     ("L", "Show or hide the side panel"),
     ("H", "Switch the side panel between files and history"),
@@ -245,6 +246,9 @@ pub struct Application {
     wheel: f32,
     /// Scroll position of full size images, shared by all of them.
     scroll_offset: egui::Vec2,
+    /// The image being zoomed into and the point of it to center, as fractions
+    /// of its size; kept until its full size is known.
+    zoom_target: Option<(PathBuf, egui::Vec2)>,
     /// How far the image shown last in original size can be scrolled.
     scroll_max: egui::Vec2,
     scroll_step: u32,
@@ -455,6 +459,7 @@ impl Application {
             new_directory: None,
             wheel: 0.0,
             scroll_offset: egui::Vec2::ZERO,
+            zoom_target: None,
             scroll_max: egui::Vec2::ZERO,
             scroll_step,
             large_scroll_step,
@@ -1672,6 +1677,33 @@ impl Application {
             image = image.max_size(unturned_view);
         }
 
+        // Scrolls to the double clicked point, once the image can be measured.
+        if let Some((target, point)) = &self.zoom_target {
+            if target != path || !self.original_size {
+                self.zoom_target = None;
+            } else {
+                let pixels = match &tiled {
+                    Some(Ok(egui::load::ImagePoll::Ready { image })) => {
+                        Some(egui::vec2(image.size[0] as f32, image.size[1] as f32))
+                    }
+                    Some(_) => None,
+                    None => image
+                        .load_for_size(ui.ctx(), unturned_view)
+                        .ok()
+                        .and_then(|poll| poll.size()),
+                };
+                if let Some(pixels) = pixels {
+                    let size = turned(pixels * scale, turns);
+                    let (stored, point) = (self.scroll_offset, *point);
+                    self.scroll_offset = egui::vec2(
+                        centering_offset(stored.x, point.x, size.x, view.x),
+                        centering_offset(stored.y, point.y, size.y, view.y),
+                    );
+                    self.zoom_target = None;
+                }
+            }
+        }
+
         let mut moves = Vec::new();
 
         let mut scroll_area = egui::ScrollArea::both()
@@ -1690,6 +1722,8 @@ impl Application {
         }
 
         let mut background = None;
+        // Where the image is on the screen.
+        let mut shown_rect = egui::Rect::NOTHING;
         // Replaced below, by the closure which is always called.
         let mut load = Err(egui::load::LoadError::NotSupported);
         let output = scroll_area.show(ui, |ui| {
@@ -1719,6 +1753,7 @@ impl Application {
             let size = turned(unturned, turns);
             let (area, response) = ui.allocate_exact_size(size.max(view), egui::Sense::click());
             background = Some(response);
+            shown_rect = egui::Rect::from_center_size(area.center(), size);
             let rect = egui::Rect::from_center_size(area.center(), unturned);
             let angle = f32::from(turns) * std::f32::consts::FRAC_PI_2;
             match &tiled {
@@ -1757,10 +1792,25 @@ impl Application {
         });
 
         if let Some(response) = background {
+            if !self.original_size
+                && matches!(load, Ok(true))
+                && response.double_clicked()
+                && let Some(pointer) = response.interact_pointer_pos()
+            {
+                // A click next to the image means its closest point.
+                let point = (pointer - shown_rect.min) / shown_rect.size();
+                self.zoom_target = Some((
+                    path.to_path_buf(),
+                    point.clamp(egui::Vec2::ZERO, egui::Vec2::splat(1.0)),
+                ));
+                self.original_size = true;
+                ui.ctx().request_repaint();
+            }
             self.image_menu(&response);
         }
 
-        if self.original_size {
+        // Not right after a double click, when the fitted image is still shown.
+        if self.original_size && self.zoom_target.is_none() {
             let max = (output.content_size - output.inner_rect.size()).max(egui::Vec2::ZERO);
             let shown = output.state.clamped_offset();
             self.scroll_max = max;
@@ -2300,6 +2350,17 @@ fn scrolled_offset(stored: f32, delta: f32, max: f32) -> f32 {
     }
 
     (stored.min(max) + delta).clamp(0.0, max)
+}
+
+/// Scroll offset along one axis which puts `point`, a fraction of the image's
+/// size, in the middle of the view, as far as the image allows.
+fn centering_offset(stored: f32, point: f32, size: f32, view: f32) -> f32 {
+    // Keep it for other images if this one can't be scrolled.
+    if size <= view {
+        return stored;
+    }
+
+    (point * size - view / 2.0).clamp(0.0, size - view)
 }
 
 /// Whether an image of this size needs scrolling. Scaling to the view can exceed
@@ -2857,6 +2918,15 @@ mod test {
         // Nothing to do along this axis.
         assert_eq!(scrolled_offset(300.0, 0.0, 100.0), 300.0);
         assert_eq!(scrolled_offset(300.0, 50.0, 0.0), 300.0);
+    }
+
+    #[test]
+    fn zooming_at_point() {
+        assert_eq!(centering_offset(7.0, 0.5, 1000.0, 200.0), 400.0);
+        // Points near the edges can't reach the middle.
+        assert_eq!(centering_offset(7.0, 0.0, 1000.0, 200.0), 0.0);
+        assert_eq!(centering_offset(7.0, 1.0, 1000.0, 200.0), 800.0);
+        assert_eq!(centering_offset(7.0, 0.3, 100.0, 200.0), 7.0);
     }
 
     #[test]
