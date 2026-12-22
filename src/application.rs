@@ -70,8 +70,8 @@ const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif, webp, jxl, cr3";
 /// Keys listed in the help window; keep in sync with the handling of input.
 const KEY_BINDINGS: [(&str, &str); 28] = [
     ("F1", "Show or close this help"),
-    ("Down / Right / PgDown / Space", "Next image"),
-    ("Up / Left / PgUp / Backspace", "Previous image"),
+    ("PgDown / Space", "Next image"),
+    ("PgUp / Backspace", "Previous image"),
     ("Home", "First image"),
     ("End", "Last image"),
     ("Mouse wheel", "Next/previous image"),
@@ -161,14 +161,9 @@ const SCROLL_KEYS: [(Key, egui::Vec2); 4] = [
     (Key::ArrowDown, egui::vec2(0.0, 1.0)),
 ];
 
-/// The arrows among them scroll the image instead in fullscreen.
-const MOVE_KEYS: [(Key, Move); 10] = [
-    (Key::ArrowDown, Move::Next),
-    (Key::ArrowRight, Move::Next),
+const MOVE_KEYS: [(Key, Move); 6] = [
     (Key::PageDown, Move::Next),
     (Key::Space, Move::Next),
-    (Key::ArrowUp, Move::Previous),
-    (Key::ArrowLeft, Move::Previous),
     (Key::PageUp, Move::Previous),
     (Key::Backspace, Move::Previous),
     (Key::Home, Move::First),
@@ -2576,13 +2571,11 @@ impl eframe::App for Application {
                 self.trash_request = self.path.clone().map(|path| vec![path]);
             }
 
-            let fullscreen = is_fullscreen(ctx);
-            if fullscreen {
+            if is_fullscreen(ctx) {
                 self.scroll_with_keys(ctx);
             }
             for (key, step) in MOVE_KEYS {
-                let scrolls = fullscreen && SCROLL_KEYS.iter().any(|&(arrow, _)| arrow == key);
-                if !scrolls && ctx.input(|i| i.key_pressed(key)) {
+                if ctx.input(|i| i.key_pressed(key)) {
                     self.move_selection(step);
                 }
             }
