@@ -1062,10 +1062,14 @@ impl Application {
                         ui.selectable_value(&mut by, option, option.label());
                     }
                 });
-            ui.selectable_value(&mut ascending, true, "⬆")
-                .on_hover_text("Ascending");
-            ui.selectable_value(&mut ascending, false, "⬇")
-                .on_hover_text("Descending");
+            let (arrow, hint) = if ascending {
+                ("⬆", "Ascending")
+            } else {
+                ("⬇", "Descending")
+            };
+            if ui.button(arrow).on_hover_text(hint).clicked() {
+                ascending = !ascending;
+            }
             egui::ComboBox::from_id_salt("filter")
                 .selected_text(selected)
                 .show_ui(ui, |ui| {
