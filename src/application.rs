@@ -1457,7 +1457,7 @@ impl Application {
                         .sense(egui::Sense::click_and_drag());
                     let details = self.details.get(path);
                     let column = match self.sort_by {
-                        SortBy::Name | SortBy::Extension => None,
+                        SortBy::Name => None,
                         SortBy::Size => details.map(|d| sort::human_size(d.size)),
                         SortBy::Date => details.and_then(|d| d.modified).map(sort::timestamp),
                     };

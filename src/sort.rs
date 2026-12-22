@@ -12,18 +12,16 @@ use std::time::SystemTime;
 pub enum SortBy {
     #[default]
     Name,
-    Extension,
     Size,
     Date,
 }
 
 impl SortBy {
-    pub const ALL: [SortBy; 4] = [Self::Name, Self::Extension, Self::Size, Self::Date];
+    pub const ALL: [SortBy; 3] = [Self::Name, Self::Size, Self::Date];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Name => "name",
-            Self::Extension => "extension",
             Self::Size => "size",
             Self::Date => "date",
         }
@@ -36,8 +34,7 @@ impl SortBy {
     /// The following one, the last is followed by the first.
     pub fn next(self) -> Self {
         match self {
-            Self::Name => Self::Extension,
-            Self::Extension => Self::Size,
+            Self::Name => Self::Size,
             Self::Size => Self::Date,
             Self::Date => Self::Name,
         }
@@ -69,17 +66,12 @@ pub fn sort_files(
     by: SortBy,
     ascending: bool,
 ) {
-    let extension = |path: &Path| {
-        path.extension()
-            .map(|ext| ext.to_string_lossy().to_lowercase())
-    };
     let size = |path: &Path| details.get(path).map(|d| d.size);
     let modified = |path: &Path| details.get(path).and_then(|d| d.modified);
 
     files.sort_by(|a, b| {
         let order = match by {
             SortBy::Name => Ordering::Equal,
-            SortBy::Extension => extension(a).cmp(&extension(b)),
             SortBy::Size => size(a).cmp(&size(b)),
             SortBy::Date => modified(a).cmp(&modified(b)),
         }
@@ -143,7 +135,6 @@ mod test {
 
         assert_eq!(sorted(SortBy::Name, true), "a.png b.JPG c.jpg");
         assert_eq!(sorted(SortBy::Name, false), "c.jpg b.JPG a.png");
-        assert_eq!(sorted(SortBy::Extension, true), "b.JPG c.jpg a.png");
         assert_eq!(sorted(SortBy::Size, true), "b.JPG c.jpg a.png");
         assert_eq!(sorted(SortBy::Size, false), "a.png c.jpg b.JPG");
         assert_eq!(sorted(SortBy::Date, true), "c.jpg a.png b.JPG");
