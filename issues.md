@@ -24,3 +24,9 @@ the monitor. Other formats (PNG, WebP, GIF and so on) still are.
 
 JPEG XL images (`jxl_loader.rs`) are affected too: they are decoded whole into
 one texture, with no tiling and no scaling down for images fitted to the window.
+
+## The scroll offset of zoomed images is not restored after the view grows
+
+Larger view: entering fullscreen or enlarging the window leaves less room to
+scroll, so an offset near the edge gets trimmed, and going back doesn't restore
+it.

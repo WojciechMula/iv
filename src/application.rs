@@ -1686,30 +1686,29 @@ impl Application {
             image = image.max_size(unturned_view);
         }
 
-        // Scrolls to the double clicked point, once the image can be measured.
+        // Size on screen of the image in original size, once it's known.
+        let full_size = self.original_size.then(|| match &tiled {
+            Some(Ok(egui::load::ImagePoll::Ready { image })) => {
+                Some(egui::vec2(image.size[0] as f32, image.size[1] as f32))
+            }
+            Some(_) => None,
+            None => image
+                .load_for_size(ui.ctx(), unturned_view)
+                .ok()
+                .and_then(|poll| poll.size()),
+        });
+        let full_size = full_size.flatten().map(|size| turned(size * scale, turns));
+
+        // Scrolls to the double clicked point.
         if let Some((target, point)) = &self.zoom_target {
             if target != path || !self.original_size {
                 self.zoom_target = None;
-            } else {
-                let pixels = match &tiled {
-                    Some(Ok(egui::load::ImagePoll::Ready { image })) => {
-                        Some(egui::vec2(image.size[0] as f32, image.size[1] as f32))
-                    }
-                    Some(_) => None,
-                    None => image
-                        .load_for_size(ui.ctx(), unturned_view)
-                        .ok()
-                        .and_then(|poll| poll.size()),
-                };
-                if let Some(pixels) = pixels {
-                    let size = turned(pixels * scale, turns);
-                    let (stored, point) = (self.scroll_offset, *point);
-                    self.scroll_offset = egui::vec2(
-                        centering_offset(stored.x, point.x, size.x, view.x),
-                        centering_offset(stored.y, point.y, size.y, view.y),
-                    );
-                    self.zoom_target = None;
-                }
+            } else if let Some(size) = full_size {
+                self.scroll_offset = egui::vec2(
+                    centering_offset(point.x, size.x, view.x),
+                    centering_offset(point.y, size.y, view.y),
+                );
+                self.zoom_target = None;
             }
         }
 
@@ -1725,9 +1724,18 @@ impl Application {
                 mouse_wheel: false,
                 ..egui::scroll_area::ScrollSource::ALL
             });
-        let stored = self.scroll_offset;
         if self.original_size {
-            scroll_area = scroll_area.scroll_offset(stored);
+            // The offset may come from a larger image, and egui would draw this
+            // one scrolled past its end. Unknown size means nothing to scroll.
+            let offset = match full_size {
+                Some(size) => {
+                    let max = (size - view).max(egui::Vec2::ZERO);
+                    self.scroll_offset = self.scroll_offset.min(max);
+                    self.scroll_offset
+                }
+                None => egui::Vec2::ZERO,
+            };
+            scroll_area = scroll_area.scroll_offset(offset);
         }
 
         let mut background = None;
@@ -1821,12 +1829,11 @@ impl Application {
         // Not right after a double click, when the fitted image is still shown.
         if self.original_size && self.zoom_target.is_none() {
             let max = (output.content_size - output.inner_rect.size()).max(egui::Vec2::ZERO);
-            let shown = output.state.clamped_offset();
             self.scroll_max = max;
-            self.scroll_offset = egui::vec2(
-                kept_offset(stored.x, shown.x, max.x),
-                kept_offset(stored.y, shown.y, max.y),
-            );
+            // Keeps the offset while the image is loading.
+            if full_size.is_some() {
+                self.scroll_offset = output.state.clamped_offset();
+            }
         }
 
         (moves, load)
@@ -2177,17 +2184,6 @@ fn listable_ancestor(dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// The offset to remember along one axis. An image too small for the stored offset
-/// shows it clamped to `max`, which keeps the stored one; any other change comes
-/// from the user.
-fn kept_offset(stored: f32, shown: f32, max: f32) -> f32 {
-    if (shown - stored.min(max)).abs() < 0.5 {
-        stored
-    } else {
-        shown
-    }
-}
-
 /// Follows directories which have no listed files and just one subdirectory.
 /// Returns the first one which is different: going down the only subdirectory
 /// is entered, going `up` the parent.
@@ -2351,26 +2347,20 @@ fn turned(size: egui::Vec2, turns: u8) -> egui::Vec2 {
     }
 }
 
-/// Scroll offset along one axis after moving by `delta`. The stored one may
-/// exceed `max`, as it's shared by images, so moving starts from what is shown.
+/// Scroll offset along one axis after moving by `delta`.
 fn scrolled_offset(stored: f32, delta: f32, max: f32) -> f32 {
-    // Keep it for other images if this one can't be scrolled.
+    // Also keeps the offset while an image is loading.
     if delta == 0.0 || max <= 0.0 {
         return stored;
     }
 
-    (stored.min(max) + delta).clamp(0.0, max)
+    (stored + delta).clamp(0.0, max)
 }
 
 /// Scroll offset along one axis which puts `point`, a fraction of the image's
 /// size, in the middle of the view, as far as the image allows.
-fn centering_offset(stored: f32, point: f32, size: f32, view: f32) -> f32 {
-    // Keep it for other images if this one can't be scrolled.
-    if size <= view {
-        return stored;
-    }
-
-    (point * size - view / 2.0).clamp(0.0, size - view)
+fn centering_offset(point: f32, size: f32, view: f32) -> f32 {
+    (point * size - view / 2.0).clamp(0.0, (size - view).max(0.0))
 }
 
 /// Whether an image of this size needs scrolling. Scaling to the view can exceed
@@ -2907,23 +2897,10 @@ mod test {
     }
 
     #[test]
-    fn shared_scroll_offset() {
-        // A smaller image clamps the offset, which is still remembered.
-        assert_eq!(kept_offset(300.0, 100.0, 100.0), 300.0);
-        assert_eq!(kept_offset(300.0, 0.0, 0.0), 300.0);
-        assert_eq!(kept_offset(300.0, 300.0, 500.0), 300.0);
-        // The user scrolled.
-        assert_eq!(kept_offset(300.0, 320.0, 500.0), 320.0);
-        assert_eq!(kept_offset(300.0, 80.0, 100.0), 80.0);
-    }
-
-    #[test]
     fn keyboard_scrolling() {
         assert_eq!(scrolled_offset(10.0, 50.0, 100.0), 60.0);
         assert_eq!(scrolled_offset(80.0, 50.0, 100.0), 100.0);
         assert_eq!(scrolled_offset(10.0, -50.0, 100.0), 0.0);
-        // Starts from the clamped offset which is shown.
-        assert_eq!(scrolled_offset(300.0, -1.0, 100.0), 99.0);
         // Nothing to do along this axis.
         assert_eq!(scrolled_offset(300.0, 0.0, 100.0), 300.0);
         assert_eq!(scrolled_offset(300.0, 50.0, 0.0), 300.0);
@@ -2931,11 +2908,11 @@ mod test {
 
     #[test]
     fn zooming_at_point() {
-        assert_eq!(centering_offset(7.0, 0.5, 1000.0, 200.0), 400.0);
+        assert_eq!(centering_offset(0.5, 1000.0, 200.0), 400.0);
         // Points near the edges can't reach the middle.
-        assert_eq!(centering_offset(7.0, 0.0, 1000.0, 200.0), 0.0);
-        assert_eq!(centering_offset(7.0, 1.0, 1000.0, 200.0), 800.0);
-        assert_eq!(centering_offset(7.0, 0.3, 100.0, 200.0), 7.0);
+        assert_eq!(centering_offset(0.0, 1000.0, 200.0), 0.0);
+        assert_eq!(centering_offset(1.0, 1000.0, 200.0), 800.0);
+        assert_eq!(centering_offset(0.3, 100.0, 200.0), 0.0);
     }
 
     #[test]
