@@ -53,11 +53,13 @@ const SKIP_EMPTY_KEY: &str = "skip_empty";
 const NEXT_AFTER_MARK_KEY: &str = "next_after_mark";
 /// Distances the arrow keys scroll the image by in fullscreen, in screen pixels.
 const SCROLL_STEP_KEY: &str = "scroll_step";
-const LARGE_SCROLL_STEP_KEY: &str = "large_scroll_step";
-const PRECISE_SCROLL_STEP_KEY: &str = "precise_scroll_step";
+const SHIFT_SCROLL_STEP_KEY: &str = "shift_scroll_step";
+const CTRL_SCROLL_STEP_KEY: &str = "ctrl_scroll_step";
+const CTRL_SHIFT_SCROLL_STEP_KEY: &str = "ctrl_shift_scroll_step";
 const DEFAULT_SCROLL_STEP: u32 = 50;
-const DEFAULT_LARGE_SCROLL_STEP: u32 = 200;
-const DEFAULT_PRECISE_SCROLL_STEP: u32 = 1;
+const DEFAULT_SHIFT_SCROLL_STEP: u32 = 200;
+const DEFAULT_CTRL_SCROLL_STEP: u32 = 250;
+const DEFAULT_CTRL_SHIFT_SCROLL_STEP: u32 = 1;
 const SCROLL_STEP_RANGE: RangeInclusive<u32> = 1..=10000;
 /// Stops skipping in case symbolic links form a cycle.
 const MAX_SKIPPED: usize = 64;
@@ -66,7 +68,7 @@ const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
 const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif, webp, jxl, cr3";
 
 /// Keys listed in the help window; keep in sync with the handling of input.
-const KEY_BINDINGS: [(&str, &str); 27] = [
+const KEY_BINDINGS: [(&str, &str); 28] = [
     ("F1", "Show or close this help"),
     ("Down / Right / PgDown / Space", "Next image"),
     ("Up / Left / PgUp / Backspace", "Previous image"),
@@ -83,8 +85,9 @@ const KEY_BINDINGS: [(&str, &str); 27] = [
     ("[", "Rotate the image right"),
     ("F", "Enter or leave fullscreen"),
     ("Arrows in fullscreen", "Scroll the image"),
-    ("Ctrl + arrows in fullscreen", "Scroll by a large step"),
-    ("Shift + arrows in fullscreen", "Scroll precisely"),
+    ("Shift + arrows in fullscreen", "Scroll by a large step"),
+    ("Ctrl + arrows in fullscreen", "Scroll by a larger step"),
+    ("Ctrl + Shift + arrows in fullscreen", "Scroll precisely"),
     ("I", "Show or hide the position and name of the image"),
     ("S", "Sort by the next criterion"),
     ("Shift + S", "Switch between ascending and descending order"),
@@ -252,10 +255,9 @@ pub struct Application {
     /// How far the image shown last in original size can be scrolled.
     scroll_max: egui::Vec2,
     scroll_step: u32,
-    /// Used with Ctrl.
-    large_scroll_step: u32,
-    /// Used with Shift.
-    precise_scroll_step: u32,
+    shift_scroll_step: u32,
+    ctrl_scroll_step: u32,
+    ctrl_shift_scroll_step: u32,
     cache: ImageCache,
     /// Memory allowed for images, in megabytes.
     cache_limit_mb: usize,
@@ -412,8 +414,10 @@ impl Application {
                 .clamp(*SCROLL_STEP_RANGE.start(), *SCROLL_STEP_RANGE.end())
         };
         let scroll_step = step(SCROLL_STEP_KEY, DEFAULT_SCROLL_STEP);
-        let large_scroll_step = step(LARGE_SCROLL_STEP_KEY, DEFAULT_LARGE_SCROLL_STEP);
-        let precise_scroll_step = step(PRECISE_SCROLL_STEP_KEY, DEFAULT_PRECISE_SCROLL_STEP);
+        let shift_scroll_step = step(SHIFT_SCROLL_STEP_KEY, DEFAULT_SHIFT_SCROLL_STEP);
+        let ctrl_scroll_step = step(CTRL_SCROLL_STEP_KEY, DEFAULT_CTRL_SCROLL_STEP);
+        let ctrl_shift_scroll_step =
+            step(CTRL_SHIFT_SCROLL_STEP_KEY, DEFAULT_CTRL_SHIFT_SCROLL_STEP);
 
         let rotations = saved
             .and_then(|storage| eframe::get_value(storage, ROTATIONS_KEY))
@@ -462,8 +466,9 @@ impl Application {
             zoom_target: None,
             scroll_max: egui::Vec2::ZERO,
             scroll_step,
-            large_scroll_step,
-            precise_scroll_step,
+            shift_scroll_step,
+            ctrl_scroll_step,
+            ctrl_shift_scroll_step,
             cache: ImageCache::default(),
             cache_limit_mb,
             total_memory_mb,
@@ -1563,12 +1568,11 @@ impl Application {
         if modifiers.alt {
             return;
         }
-        let step = if modifiers.shift {
-            self.precise_scroll_step
-        } else if modifiers.command {
-            self.large_scroll_step
-        } else {
-            self.scroll_step
+        let step = match (modifiers.command, modifiers.shift) {
+            (false, false) => self.scroll_step,
+            (false, true) => self.shift_scroll_step,
+            (true, false) => self.ctrl_scroll_step,
+            (true, true) => self.ctrl_shift_scroll_step,
         };
         // Steps are in screen pixels, offsets in points.
         let delta = direction * step as f32 / ctx.pixels_per_point();
@@ -1892,8 +1896,9 @@ impl Application {
         ui.horizontal(|ui| {
             for (label, step) in [
                 ("Arrow:", &mut self.scroll_step),
-                ("Ctrl + arrow:", &mut self.large_scroll_step),
-                ("Shift + arrow:", &mut self.precise_scroll_step),
+                ("Shift + arrow:", &mut self.shift_scroll_step),
+                ("Ctrl + arrow:", &mut self.ctrl_scroll_step),
+                ("Ctrl + Shift + arrow:", &mut self.ctrl_shift_scroll_step),
             ] {
                 ui.label(label);
                 ui.add(egui::DragValue::new(step).range(SCROLL_STEP_RANGE));
@@ -2605,10 +2610,11 @@ impl eframe::App for Application {
         storage.set_string(SKIP_EMPTY_KEY, self.skip_empty.to_string());
         storage.set_string(NEXT_AFTER_MARK_KEY, self.next_after_mark.to_string());
         storage.set_string(SCROLL_STEP_KEY, self.scroll_step.to_string());
-        storage.set_string(LARGE_SCROLL_STEP_KEY, self.large_scroll_step.to_string());
+        storage.set_string(SHIFT_SCROLL_STEP_KEY, self.shift_scroll_step.to_string());
+        storage.set_string(CTRL_SCROLL_STEP_KEY, self.ctrl_scroll_step.to_string());
         storage.set_string(
-            PRECISE_SCROLL_STEP_KEY,
-            self.precise_scroll_step.to_string(),
+            CTRL_SHIFT_SCROLL_STEP_KEY,
+            self.ctrl_shift_scroll_step.to_string(),
         );
         eframe::set_value(storage, SELECTED_KEY, &self.selected);
         storage.set_string(

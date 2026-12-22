@@ -92,7 +92,7 @@ pub fn problems(plugins: &[Plugin]) -> Vec<Option<String>> {
 }
 
 /// Shortcuts of the application, to warn about plugins taking them over.
-const BUILTIN_SHORTCUTS: [&str; 38] = [
+const BUILTIN_SHORTCUTS: [&str; 42] = [
     "F1",
     "Down",
     "Right",
@@ -131,6 +131,10 @@ const BUILTIN_SHORTCUTS: [&str; 38] = [
     "Shift+Down",
     "Shift+Left",
     "Shift+Right",
+    "Ctrl+Shift+Up",
+    "Ctrl+Shift+Down",
+    "Ctrl+Shift+Left",
+    "Ctrl+Shift+Right",
 ];
 
 /// Tells whether the shortcut of the plugin is also used by another plugin or
