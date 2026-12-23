@@ -23,7 +23,7 @@ use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
-use crate::cr3;
+use crate::raw;
 
 /// A URI scheme followed by a path of a JPEG file, for an image scaled down to the monitor.
 pub const FIT_SCHEME: &str = "jpeg-fit://";
@@ -52,7 +52,7 @@ pub fn source_uri(uri: &str) -> Option<String> {
 
 /// Is it a JPEG image shown in original size, which is painted in tiles?
 pub fn is_tiled(uri: &str) -> bool {
-    uri.starts_with(cr3::SCHEME) || (uri.starts_with("file://") && is_jpeg_uri(uri))
+    uri.starts_with(raw::SCHEME) || (uri.starts_with("file://") && is_jpeg_uri(uri))
 }
 
 /// Can the URI point to a JPEG image?
@@ -63,7 +63,7 @@ fn is_jpeg_uri(uri: &str) -> bool {
             let lowercase = path.to_lowercase();
             lowercase.ends_with(".jpg") || lowercase.ends_with(".jpeg")
         }
-        None => uri.starts_with(cr3::SCHEME) || uri.starts_with(cr3::PREVIEW_SCHEME),
+        None => uri.starts_with(raw::SCHEME) || uri.starts_with(raw::PREVIEW_SCHEME),
     }
 }
 
@@ -495,9 +495,9 @@ mod test {
     #[test]
     fn original_size_images_are_tiled() {
         assert!(is_tiled("file:///a/b.jpg"));
-        assert!(is_tiled("cr3:///a/b.CR3"));
+        assert!(is_tiled("raw:///a/b.CR3"));
         assert!(!is_tiled("file:///a/b.png"));
-        assert!(!is_tiled("cr3-preview:///a/b.CR3"));
+        assert!(!is_tiled("raw-preview:///a/b.CR3"));
         assert!(!is_tiled("jpeg-fit:///a/b.jpg"));
     }
 
@@ -505,8 +505,8 @@ mod test {
     fn only_jpeg_uris_are_taken() {
         assert!(is_jpeg_uri("file:///a/b.JPG"));
         assert!(is_jpeg_uri("file:///a/b.jpeg"));
-        assert!(is_jpeg_uri("cr3:///a/b.CR3"));
-        assert!(is_jpeg_uri("cr3-preview:///a/b.CR3"));
+        assert!(is_jpeg_uri("raw:///a/b.CR3"));
+        assert!(is_jpeg_uri("raw-preview:///a/b.CR3"));
         assert!(is_jpeg_uri("jpeg-fit:///a/b.jpg"));
         assert!(!is_jpeg_uri("jpeg-fit:///a/b.png"));
         assert_eq!(

@@ -1,10 +1,10 @@
-use crate::cr3;
 use crate::image_cache;
 use crate::image_cache::ImageCache;
 use crate::jpeg_loader;
 use crate::marks::Marks;
 use crate::plugins;
 use crate::plugins::Plugin;
+use crate::raw;
 use crate::recovery;
 use crate::recovery::Recovery;
 use crate::sort;
@@ -65,7 +65,7 @@ const SCROLL_STEP_RANGE: RangeInclusive<u32> = 1..=10000;
 const MAX_SKIPPED: usize = 64;
 const DEFAULT_DIRECTORY_ROWS: usize = 10;
 const DIRECTORY_ROWS_RANGE: RangeInclusive<usize> = 1..=50;
-const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif, webp, jxl, cr3";
+const DEFAULT_EXTENSIONS: &str = "jpg, jpeg, png, gif, webp, jxl, cr3, nef";
 
 /// Keys listed in the help window; keep in sync with the handling of input.
 const KEY_BINDINGS: [(&str, &str); 28] = [
@@ -291,7 +291,7 @@ impl Application {
             style.spacing.scroll.fade.strength = 0.0;
         });
         cc.egui_ctx
-            .add_bytes_loader(std::sync::Arc::new(cr3::Cr3Loader::default()));
+            .add_bytes_loader(std::sync::Arc::new(raw::RawLoader::default()));
         // After the one of egui_extras, so it's asked first.
         cc.egui_ctx.add_image_loader(std::sync::Arc::new(
             crate::jpeg_loader::JpegLoader::default(),
@@ -1664,7 +1664,7 @@ impl Application {
         // One image pixel per screen pixel, also on HiDPI screens.
         let scale = 1.0 / ui.ctx().pixels_per_point();
         let uri = image_uri(path, self.original_size);
-        let preview = uri.starts_with(cr3::PREVIEW_SCHEME);
+        let preview = uri.starts_with(raw::PREVIEW_SCHEME);
         let turns = self.rotations.get(path).copied().unwrap_or(0);
         // The view as seen by the image before it's turned.
         let unturned_view = turned(view, turns);
@@ -2149,9 +2149,9 @@ fn total_memory(meminfo: &str) -> Option<usize> {
 
 /// What to load to show the image, either fitted to the view or in original size.
 fn image_uri(path: &Path, original_size: bool) -> String {
-    let scheme = match has_extension(path, &["cr3".to_owned()]) {
-        true if original_size => cr3::SCHEME,
-        true => cr3::PREVIEW_SCHEME,
+    let scheme = match has_extension(path, &raw::EXTENSIONS.map(str::to_owned)) {
+        true if original_size => raw::SCHEME,
+        true => raw::PREVIEW_SCHEME,
         // Fitted to the window, it doesn't need the pixels the screen can't show.
         false if !original_size && has_extension(path, &["jpg".to_owned(), "jpeg".to_owned()]) => {
             jpeg_loader::FIT_SCHEME
