@@ -11,6 +11,9 @@ use crate::sort;
 use crate::sort::Details;
 use crate::sort::SortBy;
 use crate::tiles::Tiles;
+use crate::usage;
+use crate::usage::Feature;
+use crate::usage::Usage;
 use egui::Key;
 use log::error;
 use std::collections::HashMap;
@@ -279,6 +282,10 @@ pub struct Application {
     plugin_receiver: mpsc::Receiver<plugins::Finished>,
     /// Textures of the image shown in original size, as it is painted in tiles.
     tiles: Tiles,
+    /// How often each feature gets used.
+    usage: Usage,
+    /// The image is being dragged, so it's counted once.
+    panning: bool,
 }
 
 impl Application {
@@ -304,6 +311,8 @@ impl Application {
             Some(state) => Some(state),
             None => cc.storage.map(|storage| storage as &dyn eframe::Storage),
         };
+
+        let with_path = path.is_some();
 
         // A directory is listed; a file is shown along with its siblings. Without
         // a path the last visited directory is used, or home if it's gone.
@@ -480,6 +489,8 @@ impl Application {
             plugin_sender,
             plugin_receiver,
             tiles: Tiles::default(),
+            usage: Usage::open(eframe::storage_dir(APP_ID).map(|dir| dir.join(usage::FILE_NAME))),
+            panning: false,
         };
         app.set_files(files);
 
@@ -489,6 +500,9 @@ impl Application {
                 app.scroll_to_selected = true;
             }
             None => app.restore_selection(),
+        }
+        if with_path {
+            app.usage.record(Feature::StartWithPath);
         }
 
         app
@@ -527,6 +541,7 @@ impl Application {
         if let Some(index) = pressed
             && let Some(file) = self.path.clone()
         {
+            self.usage.record(Feature::PluginKey);
             self.run_plugin(ctx, index, &file);
         }
     }
@@ -769,6 +784,7 @@ impl Application {
             let path = state.parent.join(&name);
             match std::fs::create_dir(&path) {
                 Ok(()) => {
+                    self.usage.record(Feature::NewDirectory);
                     self.new_directory = None;
                     self.refresh(Area::Directories, ctx);
                 }
@@ -1079,6 +1095,15 @@ impl Application {
                 });
         });
 
+        if by != self.sort_by {
+            self.usage.record(Feature::SortList);
+        }
+        if ascending != self.sort_ascending {
+            self.usage.record(Feature::SortOrderButton);
+        }
+        if filter != self.filter {
+            self.usage.record(Feature::FilterList);
+        }
         self.set_order(by, ascending);
         self.set_filter(filter);
     }
@@ -1148,6 +1173,9 @@ impl Application {
         };
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let target = resolve_path(&input, &self.current_dir, home.as_deref());
+        if target.is_file() || target.is_dir() {
+            self.usage.record(Feature::PastedPath);
+        }
 
         if target.is_file() {
             if has_extension(&target, &parse_extensions(&self.extensions)) {
@@ -1210,6 +1238,7 @@ impl Application {
             let input = self.path_input.take().unwrap_or_default();
 
             if accepted && !input.is_empty() && input != current {
+                self.usage.record(Feature::TypedPath);
                 self.go_to(&input);
             }
         }
@@ -1352,13 +1381,24 @@ impl Application {
         }
 
         if let Some((file, dir)) = moved {
+            self.usage.record(match how {
+                Transfer::Move => Feature::DragMove,
+                Transfer::Copy => Feature::DragCopy,
+                Transfer::Link => Feature::DragLink,
+            });
             self.transfer_files(ui.ctx(), &[file], &dir, how);
         }
         if let Some((how, dir)) = transfer_marked {
+            self.usage.record(match how {
+                Transfer::Move => Feature::MoveMarked,
+                Transfer::Copy => Feature::CopyMarked,
+                Transfer::Link => Feature::LinkMarked,
+            });
             let files = self.marked_files();
             self.transfer_files(ui.ctx(), &files, &dir, how);
         }
         if let Some(mut dir) = clicked {
+            self.usage.record(Feature::DirectoryClick);
             if self.skip_empty {
                 let up = Some(dir.as_path()) == self.current_dir.parent();
                 let extensions = parse_extensions(&self.extensions);
@@ -1506,26 +1546,32 @@ impl Application {
         }
 
         if let Some(path) = clicked {
+            self.usage.record(Feature::FileClick);
             self.select(path);
         }
         if let Some(position) = new_directory {
             self.start_new_directory(position);
         }
         if let Some((index, file)) = plugin_run {
+            self.usage.record(Feature::PluginMenu);
             self.run_plugin(ui.ctx(), index, &file);
         }
         if clear_marks {
+            self.usage.record(Feature::ClearMarks);
             self.clear_marks();
         }
         if undo {
+            self.usage.record(Feature::UndoMarksMenu);
             self.undo_marks();
         }
         if let Some(path) = trashed {
+            self.usage.record(Feature::TrashMenu);
             self.trash_request = Some(vec![path]);
             // The dialog is drawn in the following frame.
             ui.ctx().request_repaint();
         }
         if trash_listed {
+            self.usage.record(Feature::TrashListed);
             self.request_trash_listed();
             ui.ctx().request_repaint();
         }
@@ -1569,6 +1615,15 @@ impl Application {
             (true, false) => self.ctrl_scroll_step,
             (true, true) => self.ctrl_shift_scroll_step,
         };
+        if direction != egui::Vec2::ZERO {
+            self.usage
+                .record(match (modifiers.command, modifiers.shift) {
+                    (false, false) => Feature::ArrowScroll,
+                    (false, true) => Feature::ShiftArrowScroll,
+                    (true, false) => Feature::CtrlArrowScroll,
+                    (true, true) => Feature::CtrlShiftArrowScroll,
+                });
+        }
         // Steps are in screen pixels, offsets in points.
         let delta = direction * step as f32 / ctx.pixels_per_point();
 
@@ -1588,11 +1643,15 @@ impl Application {
                 "Fullscreen"
             };
             if ui.button(label).clicked() {
+                if !is_fullscreen(ui.ctx()) {
+                    self.usage.record(Feature::FullscreenMenu);
+                }
                 self.toggle_fullscreen(ui.ctx());
             }
             if let Some(file) = self.path.clone()
                 && let Some(index) = plugin_items(ui, &self.plugins)
             {
+                self.usage.record(Feature::PluginMenu);
                 self.run_plugin(ui.ctx(), index, &file);
             }
         });
@@ -1604,6 +1663,7 @@ impl Application {
             return;
         };
 
+        self.usage.record(Feature::Rotate);
         let turns = (self.rotations.get(path).copied().unwrap_or(0) + quarters) % 4;
         if turns == 0 {
             self.rotations.remove(path);
@@ -1798,6 +1858,17 @@ impl Application {
                 }
             }
 
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.panning = false;
+            } else if draggable
+                && hovered
+                && !self.panning
+                && ui.input(|i| i.pointer.is_decidedly_dragging())
+            {
+                self.panning = true;
+                self.usage.record(Feature::DragPan);
+            }
+
             if draggable && hovered {
                 let cursor = if ui.input(|i| i.pointer.primary_down()) {
                     egui::CursorIcon::Grabbing
@@ -1821,6 +1892,7 @@ impl Application {
                     point.clamp(egui::Vec2::ZERO, egui::Vec2::splat(1.0)),
                 ));
                 self.original_size = true;
+                self.usage.record(Feature::DoubleClickZoom);
                 ui.ctx().request_repaint();
             }
             self.image_menu(&response);
@@ -1864,6 +1936,7 @@ impl Application {
             });
 
         if let Some(dir) = clicked {
+            self.usage.record(Feature::HistoryClick);
             self.change_directory(dir);
             self.show_history = false;
         }
@@ -1871,6 +1944,27 @@ impl Application {
 
     fn config(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| self.settings(ui));
+    }
+
+    /// How often each feature has been used.
+    fn usage_report(&self, ui: &mut egui::Ui) {
+        ui.collapsing("Feature usage", |ui| {
+            egui::Grid::new("usage")
+                .num_columns(3)
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.strong("Feature");
+                    ui.strong("Uses");
+                    ui.strong("Last used");
+                    ui.end_row();
+                    for (feature, stats) in self.usage.summary() {
+                        ui.label(feature.label());
+                        ui.label(stats.count.to_string());
+                        ui.label(stats.last);
+                        ui.end_row();
+                    }
+                });
+        });
     }
 
     fn settings(&mut self, ui: &mut egui::Ui) {
@@ -1918,6 +2012,8 @@ impl Application {
         ui.label(format!("In use: {in_use} MB"));
         ui.separator();
         self.plugin_settings(ui);
+        ui.separator();
+        self.usage_report(ui);
         ui.separator();
 
         if ui.button("Close").clicked() {
@@ -2065,6 +2161,11 @@ fn open_recovery(
     }
 
     (Some(recovery), recovered)
+}
+
+/// Whether the event comes from holding a key down.
+fn is_key_repeat(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key { repeat: true, .. })
 }
 
 fn is_fullscreen(ctx: &egui::Context) -> bool {
@@ -2456,128 +2557,9 @@ fn list_directory(dir: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
 
 impl eframe::App for Application {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // The confirmation handles its keys itself.
-        if self.trash_request.is_some() || self.new_directory.is_some() {
-            return;
-        }
-
-        // F1 works also while typing; other keys are blocked by the help window.
-        if ctx.input(|i| i.key_pressed(Key::F1)) {
-            self.show_help = !self.show_help;
-        }
-        if self.show_help {
-            return;
-        }
-
-        // Letters typed into a text field are not shortcuts.
-        if ctx.egui_wants_keyboard_input() {
-            return;
-        }
-
-        let pasted: Vec<String> = ctx.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|event| match event {
-                    egui::Event::Paste(text) => Some(text.clone()),
-                    _ => None,
-                })
-                .collect()
-        });
-        for text in pasted {
-            self.paste(&text);
-        }
-
-        if ctx.input(|i| i.key_pressed(Key::C)) {
-            self.show_config = !self.show_config;
-        }
-
-        if self.show_config {
-            if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                self.show_config = false;
-            }
-        } else {
-            self.plugin_shortcuts(ctx);
-
-            if ctx.input(|i| i.key_pressed(Key::L)) {
-                self.show_files = !self.show_files;
-            }
-
-            if ctx.input(|i| i.key_pressed(Key::H)) {
-                // A closed panel opens with the history.
-                self.show_history = !(self.show_files && self.show_history);
-                self.show_files = true;
-            }
-
-            // Escape closes the history first.
-            if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                if is_fullscreen(ctx) && !(self.show_files && self.show_history) {
-                    self.toggle_fullscreen(ctx);
-                } else {
-                    self.show_history = false;
-                }
-            }
-
-            // Left is three quarters clockwise.
-            for (key, quarters) in [(Key::CloseBracket, 3), (Key::OpenBracket, 1)] {
-                if ctx.input(|i| i.key_pressed(key) && i.modifiers.is_none()) {
-                    self.rotate(quarters);
-                }
-            }
-
-            if ctx.input(|i| i.key_pressed(Key::I) && i.modifiers.is_none()) {
-                self.show_overlay = !self.show_overlay;
-            }
-
-            if ctx.input(|i| i.key_pressed(Key::F) && i.modifiers.is_none()) {
-                self.toggle_fullscreen(ctx);
-            }
-
-            let (pressed, modifiers) = ctx.input(|i| (i.key_pressed(Key::S), i.modifiers));
-            if pressed && !modifiers.command && !modifiers.alt {
-                if modifiers.shift {
-                    self.set_order(self.sort_by, !self.sort_ascending);
-                } else {
-                    self.set_order(self.sort_by.next(), self.sort_ascending);
-                }
-            }
-
-            let (pressed, modifiers) = ctx.input(|i| (i.key_pressed(Key::M), i.modifiers));
-            if pressed && !modifiers.command && !modifiers.alt {
-                if modifiers.shift {
-                    self.set_filter(self.filter.next());
-                } else {
-                    self.toggle_mark();
-                }
-            }
-
-            let (u, z, modifiers) =
-                ctx.input(|i| (i.key_pressed(Key::U), i.key_pressed(Key::Z), i.modifiers));
-            if (u && !modifiers.command || z && modifiers.command) && !modifiers.alt {
-                self.undo_marks();
-            }
-
-            let (pressed, modifiers) = ctx.input(|i| (i.key_pressed(Key::Delete), i.modifiers));
-            if pressed && modifiers.is_none() {
-                self.trash_request = self.path.clone().map(|path| vec![path]);
-            }
-
-            if is_fullscreen(ctx) {
-                self.scroll_with_keys(ctx);
-            }
-            for (key, step) in MOVE_KEYS {
-                if ctx.input(|i| i.key_pressed(key)) {
-                    self.move_selection(step);
-                }
-            }
-
-            if ctx.input(|i| i.key_pressed(Key::X)) {
-                self.original_size = false;
-            }
-
-            if ctx.input(|i| i.key_pressed(Key::Z) && !i.modifiers.command) {
-                self.original_size = true;
-            }
-        }
+        self.usage.muted = ctx.input(|i| i.events.iter().any(is_key_repeat));
+        self.keys(ctx);
+        self.usage.muted = false;
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -2627,6 +2609,167 @@ impl eframe::App for Application {
 }
 
 impl Application {
+    /// Handles the keyboard and pasting.
+    fn keys(&mut self, ctx: &egui::Context) {
+        // The confirmation handles its keys itself.
+        if self.trash_request.is_some() || self.new_directory.is_some() {
+            return;
+        }
+
+        // F1 works also while typing; other keys are blocked by the help window.
+        if ctx.input(|i| i.key_pressed(Key::F1)) {
+            self.show_help = !self.show_help;
+            if self.show_help {
+                self.usage.record(Feature::Help);
+            }
+        }
+        if self.show_help {
+            return;
+        }
+
+        // Letters typed into a text field are not shortcuts.
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+
+        let pasted: Vec<String> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::Paste(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        });
+        for text in pasted {
+            self.paste(&text);
+        }
+
+        if ctx.input(|i| i.key_pressed(Key::C)) {
+            self.show_config = !self.show_config;
+            if self.show_config {
+                self.usage.record(Feature::Configuration);
+            }
+        }
+
+        if self.show_config {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.show_config = false;
+            }
+        } else {
+            self.plugin_shortcuts(ctx);
+
+            if ctx.input(|i| i.key_pressed(Key::L)) {
+                self.show_files = !self.show_files;
+                self.usage.record(Feature::SidePanel);
+            }
+
+            if ctx.input(|i| i.key_pressed(Key::H)) {
+                // A closed panel opens with the history.
+                self.show_history = !(self.show_files && self.show_history);
+                self.show_files = true;
+                if self.show_history {
+                    self.usage.record(Feature::HistoryPanel);
+                }
+            }
+
+            // Escape closes the history first.
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                if is_fullscreen(ctx) && !(self.show_files && self.show_history) {
+                    self.toggle_fullscreen(ctx);
+                } else {
+                    self.show_history = false;
+                }
+            }
+
+            // Left is three quarters clockwise.
+            for (key, quarters) in [(Key::CloseBracket, 3), (Key::OpenBracket, 1)] {
+                if ctx.input(|i| i.key_pressed(key) && i.modifiers.is_none()) {
+                    self.rotate(quarters);
+                }
+            }
+
+            if ctx.input(|i| i.key_pressed(Key::I) && i.modifiers.is_none()) {
+                self.show_overlay = !self.show_overlay;
+                self.usage.record(Feature::Overlay);
+            }
+
+            if ctx.input(|i| i.key_pressed(Key::F) && i.modifiers.is_none()) {
+                if !is_fullscreen(ctx) {
+                    self.usage.record(Feature::FullscreenKey);
+                }
+                self.toggle_fullscreen(ctx);
+            }
+
+            let (pressed, modifiers) = ctx.input(|i| (i.key_pressed(Key::S), i.modifiers));
+            if pressed && !modifiers.command && !modifiers.alt {
+                self.usage.record(if modifiers.shift {
+                    Feature::SortOrderKey
+                } else {
+                    Feature::SortKey
+                });
+                if modifiers.shift {
+                    self.set_order(self.sort_by, !self.sort_ascending);
+                } else {
+                    self.set_order(self.sort_by.next(), self.sort_ascending);
+                }
+            }
+
+            let (pressed, modifiers) = ctx.input(|i| (i.key_pressed(Key::M), i.modifiers));
+            if pressed && !modifiers.command && !modifiers.alt {
+                if modifiers.shift {
+                    self.usage.record(Feature::FilterKey);
+                    self.set_filter(self.filter.next());
+                } else {
+                    if self.path.is_some() {
+                        self.usage.record(Feature::Mark);
+                    }
+                    self.toggle_mark();
+                }
+            }
+
+            let (u, z, modifiers) =
+                ctx.input(|i| (i.key_pressed(Key::U), i.key_pressed(Key::Z), i.modifiers));
+            if (u && !modifiers.command || z && modifiers.command) && !modifiers.alt {
+                self.usage.record(Feature::UndoMarksKey);
+                self.undo_marks();
+            }
+
+            let (pressed, modifiers) = ctx.input(|i| (i.key_pressed(Key::Delete), i.modifiers));
+            if pressed && modifiers.is_none() {
+                self.trash_request = self.path.clone().map(|path| vec![path]);
+                if self.trash_request.is_some() {
+                    self.usage.record(Feature::TrashKey);
+                }
+            }
+
+            if is_fullscreen(ctx) {
+                self.scroll_with_keys(ctx);
+            }
+            for (key, step) in MOVE_KEYS {
+                if ctx.input(|i| i.key_pressed(key)) {
+                    self.usage.record(match step {
+                        Move::Next => Feature::NextImageKey,
+                        Move::Previous => Feature::PreviousImageKey,
+                        Move::First => Feature::FirstImageKey,
+                        Move::Last => Feature::LastImageKey,
+                    });
+                    self.move_selection(step);
+                }
+            }
+
+            if ctx.input(|i| i.key_pressed(Key::X)) {
+                self.original_size = false;
+                self.usage.record(Feature::FitKey);
+            }
+
+            if ctx.input(|i| i.key_pressed(Key::Z) && !i.modifiers.command) {
+                self.original_size = true;
+                self.usage.record(Feature::OriginalSizeKey);
+            }
+        }
+    }
+
     fn draw(&mut self, ui: &mut egui::Ui) {
         let previous = self.hovered.take();
         self.finish_plugins(ui.ctx());
@@ -2720,6 +2863,7 @@ impl Application {
         });
 
         for step in moves {
+            self.usage.record(Feature::WheelMove);
             self.move_selection(step);
             ui.ctx().request_repaint();
         }

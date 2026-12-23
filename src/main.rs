@@ -11,6 +11,7 @@ mod raw;
 mod recovery;
 mod sort;
 mod tiles;
+mod usage;
 
 use application::APP_ID;
 use application::Application;
